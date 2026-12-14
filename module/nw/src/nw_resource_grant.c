@@ -1,0 +1,2107 @@
+/**************************************************************************/
+/*                                                                        */
+/*       Copyright (c) Inspur. All rights reserved.                       */
+/*                                                                        */
+/**************************************************************************/
+
+/*
+ * INCLUDE FILES
+ ****************************************************************************************
+ */
+#include <assert.h>
+#include <string.h>
+#include "node_infos_base.h"
+#include "nw_resource_grant.h"
+#include "nw_access.h"
+#include "nw_sf_scheduler.h"
+#include "mac_common.h"
+#include "psinterface.h"
+#include "ps_sw_config.h"
+
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#if defined(DYNAMIC_SF_ALLOC) && !defined(DYNAMIC_SF_ALLOC_MFTDMA)
+
+//#define SUPPORT_PTP_OPTIMIZE
+/*
+ * constant,macro and global variable definition
+ ****************************************************************************************
+ */
+
+#undef  THIS_MODULE
+#define THIS_MODULE MODULE_NW
+
+#define MAX_SF0_NUM                        (2)   
+#define MAX_CONTROLFRAME_NUM               (6)
+#define ALLOCATION_FRAME_PERIOD            (8)
+#define NUMBER_SUBFRAME_PER_RESOURCEUNIT   (2)  
+
+/* hysteresis to suppress demand jitter: only change allocation when demand
+ * differs from current allocation by more than this margin, and limit the
+ * change per FI period to avoid frequent RU pre-emption/release. */
+#define DEMAND_JITTER_HYSTERESIS           (1)
+#define DEMAND_JITTER_MAX_STEP             (1)
+
+/* backlog-aware acceleration: when demand exceeds current allocation by
+ * more than this threshold, bypass normal hysteresis and increase faster
+ * to clear accumulated data in MAC buffer. */
+#define DEMAND_JITTER_BACKLOG_THRESH       (2)
+#define DEMAND_JITTER_BACKLOG_MAX_STEP     (2)
+
+/* FIDBG test knob (AM window/RTT experiment):
+ * force the slave (node2) to keep at least this many TX RUs toward node1,
+ * and cap node1's downlink allocation so those RUs stay free.  The node2
+ * RUs are selected with a stride coprime to resourceUnitNum (32) so they
+ * are spread across the 80ms period instead of clustering at one frame.
+ * Set FIDBG_NODE2_MIN_TX_RU to 0 to disable the test. */
+#define FIDBG_NODE2_MIN_TX_RU              (4)
+#define FIDBG_NODE2_TX_STRIDE              (9)
+#define FIDBG_NODE2_TX_BASE                (9)   /* (2*17 + 1*7) % 32 */
+
+static void release_resource_with_jitter(u8 dstNodeId, u8 number);
+static void schedule_fi_control_sf(void);
+
+/* FIDBG: dump the per-RU state once per 80 ms allocation period.
+ * FIDBG_RU_DUMP_ALL = 1 prints all resourceUnitNum RUs; set to 0 to print
+ * only RUs with a non-free FI or a non-zero allocate-table entry. */
+#define FIDBG_RU_DUMP       1
+#define FIDBG_RU_DUMP_ALL   1
+#if FIDBG_RU_DUMP
+static void fidbg_dump_ru_status(void);
+#endif
+
+
+/*! PHY FRAME TYPE */
+typedef enum
+{
+    PHY_SF_TYPE_1 = 0, //OneGPWithAGC
+    PHY_SF_TYPE_2 = 1, //OneGPWithOutAGC
+    PHY_SF_TYPE_3 = 2, //TwoGPWithAGC
+    PHY_SF_TYPE_4 = 3, //TwoGPWithOutAGC
+    PHY_SF_TYPE_5 = 4, //SixGPWithAGC
+    PHY_SF_TYPE_6 = 5, //SixGPWithOutAGC
+    PHY_SF_TYPE_7 = 6, //ZeroGPWithAGC
+    PHY_SF_TYPE_8 = 7, //ZeroGPWithOutAGC
+    PHY_SF_TYPE_MAX = 9
+}phy_sf_type_t;
+
+/*! constant*/
+u8 PHY_SF_TYPE_OF_FIRST;
+u8 PHY_SF_TYPE_OF_LAST;
+u8 PHY_SF_TYPE_OF_MIDDLE;
+u8 PHY_SF_TYPE_OF_SINGLE;
+
+resourceAllocateStatus_t resourceAllocateTable[MAX_RESOURCE_UNIT_NUM];   //resource allocation table 
+
+frameResourceInfos_t     frameResourceInfos;                             //FI information
+bandAllocateInfos_t      bandInfosOfLocalNode;                           //band allocation infomation
+
+u8 resourceUnitNum;     //number of resource unit based on special frame configration
+resourceUnitMapTable_t resourceUnitMapTable;    //translation table between resource unit number and frame/subframe number
+
+static resourceUnitStatus_t resourceLinkReports[MAX_NODE_NUM][MAX_RESOURCE_UNIT_NUM];
+
+static BOOL isExposedResourceReusable(u8 resourceIdx, u8 dstNodeId);
+static u8 getLocalTxDstNode(u8 resourceIdx);
+
+/**
+  ****************************************************************************************
+  * @brief initialize sf type constant 
+  *        
+  * @param[in] u8  gapNum             gap number,only support 1,2,6.
+  *
+  * @return void
+  * 
+  * @note   called in network layer initialization
+  ****************************************************************************************
+  */
+
+void init_sfType_constant(u8 gapNum)
+{
+    //assert((gapNum == 1) || (gapNum == 2) || (gapNum == 6));
+    if(gapNum != 1 && gapNum!= 2 && gapNum!= 6){
+        plLog(ERR,"%s,%s:gapNum(%d) is not support",__FILE__,__FUNCTION__,(unsigned int)gapNum);
+    }
+    
+    PHY_SF_TYPE_OF_FIRST  = PHY_SF_TYPE_7;
+    PHY_SF_TYPE_OF_MIDDLE = PHY_SF_TYPE_8;
+    switch(gapNum){
+        case 1:
+            PHY_SF_TYPE_OF_LAST   = PHY_SF_TYPE_2;
+            PHY_SF_TYPE_OF_SINGLE = PHY_SF_TYPE_1;
+        break;
+        case 2:
+            PHY_SF_TYPE_OF_LAST   = PHY_SF_TYPE_4;
+            PHY_SF_TYPE_OF_SINGLE = PHY_SF_TYPE_3;
+        break;
+        case 6:
+            PHY_SF_TYPE_OF_LAST   = PHY_SF_TYPE_6;
+            PHY_SF_TYPE_OF_SINGLE = PHY_SF_TYPE_5;
+        break;
+        default:
+            PHY_SF_TYPE_OF_LAST   = PHY_SF_TYPE_2;
+            PHY_SF_TYPE_OF_SINGLE = PHY_SF_TYPE_1;
+        break;
+    }
+}
+/**
+  ****************************************************************************************
+  * @brief establish map table between resource unit number and frame/subframe number
+  *        based on special frame configration 
+  *        
+  * @param[in] u8  sf0Num              sf0 number in current frame configration.
+  * @param[in] u8  controlSubFrameNum  control subframe number in current frame configration
+  *
+  * @return void
+  * 
+  * @note   called in network layer initialization
+  ****************************************************************************************
+  */
+
+void generate_resourceUnitMapTable(u8 sf0Num, u8 controlSubFrameNum)
+{
+    
+    u8 numResourceUnitPerFrame;
+    u8 i;
+    u8 frameIdx = 0;
+    u8 resourceUnitIdx = 0;
+    u8 subFrameIdx = sf0Num + controlSubFrameNum - 1;
+    //sf0Num must not be bigger than MAX_SF0_NUM
+    //assert((sf0Num > 0) && (sf0Num <= MAX_SF0_NUM));
+    if(sf0Num > MAX_SF0_NUM || sf0Num == 0){
+        plLog(ERR,"%s,%s:sf0Num(%d) is not support",__FILE__,__FUNCTION__,(unsigned int)sf0Num);
+    }
+
+    //controlSumFrameNum must not be bigger than MAX_CONTROLFRAME_NUM
+    //assert((controlSubFrameNum >= 0) && (controlSubFrameNum <= MAX_CONTROLFRAME_NUM));
+    if(controlSubFrameNum > MAX_CONTROLFRAME_NUM){
+        plLog(ERR,"%s,%s:controlSubFrameNum(%d) is not support",__FILE__,__FUNCTION__,controlSubFrameNum); 
+    }
+
+    //number of resource unit per frame
+    numResourceUnitPerFrame = (u8)((10 - sf0Num - controlSubFrameNum)/NUMBER_SUBFRAME_PER_RESOURCEUNIT);
+
+    //total number of resource units In one allocation period
+    resourceUnitNum = numResourceUnitPerFrame * ALLOCATION_FRAME_PERIOD;
+    //assert(resourceUnitNum <= MAX_RESOURCE_UNIT_NUM);
+    if(resourceUnitNum > MAX_RESOURCE_UNIT_NUM){
+        plLog(ERR,"%s,%s:resourceUnitNum(%d) is biger than MAX_RESOURCE_UNIT_NUM(%d)",__FILE__,__FUNCTION__,(unsigned int)resourceUnitNum,MAX_RESOURCE_UNIT_NUM);
+    }
+    
+    //generate resource unit map table
+    memset(&resourceUnitMapTable,0,sizeof(resourceUnitMapTable_t));
+    resourceUnitMapTable.numOfResourceUnit = resourceUnitNum;
+
+    while(frameIdx < ALLOCATION_FRAME_PERIOD){
+        subFrameIdx = sf0Num + controlSubFrameNum;
+        for(i = 0; i < numResourceUnitPerFrame; i++){
+            resourceUnitMapTable.resourceUnitPos[resourceUnitIdx].frameNum      = frameIdx;
+            resourceUnitMapTable.resourceUnitPos[resourceUnitIdx].firstSubFrame = subFrameIdx;
+            if(i == numResourceUnitPerFrame - 1){       //the last resource unit of one frame
+                resourceUnitMapTable.resourceUnitPos[resourceUnitIdx].numOfSubFrame = 10 - subFrameIdx;                
+            }else{
+                resourceUnitMapTable.resourceUnitPos[resourceUnitIdx].numOfSubFrame = NUMBER_SUBFRAME_PER_RESOURCEUNIT;    
+                subFrameIdx += NUMBER_SUBFRAME_PER_RESOURCEUNIT;
+            }
+            resourceUnitIdx += 1;
+        }
+        frameIdx += 1;
+    }
+    //assert((resourceUnitIdx == resourceUnitNum)); 
+    if(resourceUnitIdx != resourceUnitNum){
+        plLog(ERR,"%s,%s:resourceUnitIdx(%d) is not equal to resourceUnitNum(%d)",__FILE__,__FUNCTION__,(unsigned int)resourceUnitIdx,(unsigned int)resourceUnitNum); 
+    }   
+}
+
+/**
+  ****************************************************************************************
+  * @brief initilize frame infomation structure of local node  
+  *        
+  * @param[in] void.
+  *
+  * @return void
+  * 
+  * @note   called immediately after last FI has been send
+  ****************************************************************************************
+  */
+  void init_frameInformation()
+  {
+    int i,j;
+    u32 ptpLinkValidMap;
+    u32 resourceOfUsedMap;
+    u32 resourceOfWaitUsedMap;
+    u8  resourceCnt;
+    u8  preResourceCnt;  
+    u8  myNodeId = get_own_node_id();
+    resourceUnitStatus_t* pResourceUnitStatus;
+    bandInfosOfLink_t*    pBandInfosOfLink;
+    //clear frame information
+    frameResourceInfos.resourceNum = resourceUnitNum;
+    frameResourceInfos.nodeIdOfFI  = myNodeId;
+    for(i = 0; i < resourceUnitNum; i++){
+        pResourceUnitStatus = &frameResourceInfos.resourceUnitStatus[i];
+        pResourceUnitStatus->busy    = 0;
+        pResourceUnitStatus->ptpFlag = 0;
+        pResourceUnitStatus->srcNodeId = 0;
+        pResourceUnitStatus->dstNodeId = 0;
+    }
+
+    //set parameters of resource unit which has allocated to local node
+    ptpLinkValidMap = bandInfosOfLocalNode.ptpLinkValidMap;
+    for(i = 0; i < MAX_NODE_NUM; i++){
+        //judge whether ptp link exit
+        if((i != (myNodeId - 1)) && ((ptpLinkValidMap & (1UL << i)) != 0)){
+            pBandInfosOfLink  = &bandInfosOfLocalNode.bandInfosOfLink[i];
+            resourceOfUsedMap = pBandInfosOfLink->resourceOfUsedMap;
+            resourceOfWaitUsedMap = pBandInfosOfLink->resourceOfWaitUsedMap;
+            
+            resourceCnt = 0;
+            preResourceCnt = 0;
+            for(j = 0; j < resourceUnitNum; j++){
+                //judge whether resource unit has been allocated to local node
+                if((resourceOfUsedMap & (1UL << j)) != 0) {
+                    resourceCnt += 1;
+
+                    //update FI
+                    pResourceUnitStatus = &frameResourceInfos.resourceUnitStatus[j];
+
+                    //assert(pResourceUnitStatus->busy == 0);     //different ptp links of local node mustn't occupy the same resource
+                    if(pResourceUnitStatus->busy != 0){
+                        plLog(ERR,"%s,%s:resourceUnitStatus[%d].busy(%d) is not equal to 0",__FILE__,__FUNCTION__,j,pResourceUnitStatus->busy); 
+                    }
+                    
+                    pResourceUnitStatus->busy    = 2;
+                    pResourceUnitStatus->ptpFlag = 0;
+                    pResourceUnitStatus->srcNodeId = myNodeId;
+                    pResourceUnitStatus->dstNodeId = pBandInfosOfLink->dstNodeId;
+                }
+
+                //judge whether resource unit has been pre-allocated to local node
+                if((resourceOfWaitUsedMap & (1UL << j)) != 0) {
+                    preResourceCnt += 1;
+
+                    //update FI
+                    pResourceUnitStatus = &frameResourceInfos.resourceUnitStatus[j];                   
+                    pResourceUnitStatus->busy    = 1;
+                    pResourceUnitStatus->ptpFlag = 0;
+                    pResourceUnitStatus->srcNodeId = myNodeId;
+                    pResourceUnitStatus->dstNodeId = pBandInfosOfLink->dstNodeId;
+                }
+            }
+
+            //number of allocated and pre-allocated resouces must be equal to grantedResourceUnitNum and waitingForGrantResourceUnitNum
+            //assert(resourceCnt == pBandInfosOfLink->grantedResourceUnitNum);
+            if(resourceCnt!= pBandInfosOfLink->grantedResourceUnitNum){
+                plLog(ERR,"%s,%s:resourceCnt(%d) is not equal to pBandInfosOfLink->grantedResourceUnitNum(%d)",__FILE__,__FUNCTION__,resourceCnt,(unsigned int)(pBandInfosOfLink->grantedResourceUnitNum));
+            }
+            //assert(preResourceCnt == pBandInfosOfLink->waitingForGrantResourceUnitNum);
+            if(preResourceCnt!= pBandInfosOfLink->waitingForGrantResourceUnitNum){
+                plLog(ERR,"%s,%s:preResourceCnt(%d) is not equal to pBandInfosOfLink->waitingForGrantResourceUnitNum(%d)",__FILE__,__FUNCTION__,preResourceCnt,(unsigned int)(pBandInfosOfLink->waitingForGrantResourceUnitNum));
+            }
+        }
+    }
+
+  }
+
+/**
+  ****************************************************************************************
+  * @brief update frame infomation structure of local node  
+  *        
+  * @param[in] void *pMsg:  pointer of trigger message
+  * @param[in] u8   condition:  trigger condition
+  *                 condition = 0: trigger frame information updation when receive FI form neighbor node
+  *                 condition = 1: trigger frame information updation when next FI sending moment is arriving
+  *
+  * @return void
+  * 
+  * @note   
+  ****************************************************************************************
+  */
+
+void update_frameInformation(void *pMsg, u8 condition)
+{
+    switch(condition){
+        case 0:
+            update_frameInformation_rcvFI((frameResourceInfos_t*)pMsg);
+            break;
+        case 1:
+            update_frameInformation_befSendFI();
+            break;
+        default:
+            break;
+    }
+
+}
+
+static BOOL isInterferenceNeighbor(u8 nodeId, u8 otherNodeId)
+{
+    u32 neighborMap;
+    u8 myNodeId = get_own_node_id();
+
+    if((nodeId == 0) || (nodeId > MAX_NODE_NUM) ||
+       (otherNodeId == 0) || (otherNodeId > MAX_NODE_NUM)){
+        return TRUE;
+    }
+    if(nodeId == otherNodeId){
+        return TRUE;
+    }
+
+    if(nodeId == myNodeId){
+        neighborMap = get_neighbour_list()->nListFor1HopMap;
+    }else{
+        neighborMap = get_topology()->connectMap[nodeId - 1];
+    }
+    if(neighborMap == 0){
+        return TRUE;
+    }
+
+    return (neighborMap & (1UL << (otherNodeId - 1))) != 0;
+}
+
+static u8 getLocalTxDstNode(u8 resourceIdx)
+{
+    u8 i;
+
+    for(i = 0; i < MAX_NODE_NUM; i++){
+        bandInfosOfLink_t *pLink = &bandInfosOfLocalNode.bandInfosOfLink[i];
+        if(((pLink->resourceOfUsedMap | pLink->resourceOfWaitUsedMap) & (1UL << resourceIdx)) != 0){
+            return pLink->dstNodeId;
+        }
+    }
+
+    return 0;
+}
+
+static BOOL isExposedResourceReusable(u8 resourceIdx, u8 dstNodeId)
+{
+    resourceAllocateStatus_t *pResource;
+    u8 myNodeId = get_own_node_id();
+    u8 reporterIdx;
+    u8 localTxDst;
+    u32 knownReporterMap = 0;
+    BOOL hasExternalLink = FALSE;
+
+    if((resourceIdx >= resourceUnitNum) ||
+       (dstNodeId == 0) || (dstNodeId > MAX_NODE_NUM)){
+        return FALSE;
+    }
+
+    localTxDst = getLocalTxDstNode(resourceIdx);
+    if((localTxDst != 0) && (localTxDst != dstNodeId)){
+        return FALSE;
+    }
+    if((frameResourceInfos.resourceUnitStatus[resourceIdx].busy > 0) &&
+       (frameResourceInfos.resourceUnitStatus[resourceIdx].dstNodeId == myNodeId) &&
+       (frameResourceInfos.resourceUnitStatus[resourceIdx].srcNodeId != myNodeId)){
+        return FALSE;
+    }
+
+    pResource = &resourceAllocateTable[resourceIdx];
+    if((pResource->busy == 0) && (pResource->twoHopNodeMap == 0)){
+        return TRUE;
+    }
+
+    for(reporterIdx = 0; reporterIdx < MAX_NODE_NUM; reporterIdx++){
+        resourceUnitStatus_t *pLink = &resourceLinkReports[reporterIdx][resourceIdx];
+
+        if(pLink->busy == 0){
+            continue;
+        }
+        if((pLink->srcNodeId == 0) || (pLink->srcNodeId > MAX_NODE_NUM) ||
+           (pLink->dstNodeId == 0) || (pLink->dstNodeId > MAX_NODE_NUM)){
+            return FALSE;
+        }
+        if((pLink->srcNodeId == myNodeId) && (pLink->dstNodeId == dstNodeId)){
+            continue;
+        }
+
+        hasExternalLink = TRUE;
+        knownReporterMap |= (1UL << reporterIdx);
+
+        if(isInterferenceNeighbor(myNodeId,pLink->dstNodeId) ||
+           isInterferenceNeighbor(dstNodeId,pLink->srcNodeId)){
+            return FALSE;
+        }
+    }
+
+    if(!hasExternalLink){
+        return (pResource->nodeId == myNodeId) && (pResource->twoHopNodeMap == 0);
+    }
+    if((pResource->twoHopNodeMap & ~knownReporterMap) != 0){
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+
+/**
+  ****************************************************************************************
+  * @brief update frame infomation structure of local node when receive FI from neighbor node
+  *        
+  * @param[in] frameResourceInfo_t *pMsg:  pointer of FI from neighbor node
+  *
+  * @return void
+  * 
+  * @note   subfuncion called by update_frameInfomation
+  ****************************************************************************************
+  */
+
+void update_frameInformation_rcvFI(frameResourceInfos_t* pMsg)
+{
+    u8  nodeIdOfFI;
+    u8  myNodeId = get_own_node_id();
+
+    int i;
+    u8  resourceNum;
+    resourceUnitStatus_t* pResourceUnitStatus;
+    resourceUnitStatus_t* pResourceUnitStatusLocal;
+
+    nodeIdOfFI  = pMsg->nodeIdOfFI;
+    resourceNum = pMsg->resourceNum;
+    plLog(INF, "FIDBG: FI-RX from node%d resourceNum=%d\r\n", nodeIdOfFI, resourceNum);
+    if(resourceNum > MAX_RESOURCE_UNIT_NUM){
+        resourceNum = MAX_RESOURCE_UNIT_NUM;
+    }
+
+    for(i = 0; i < resourceNum; i++){
+
+        pResourceUnitStatus = &pMsg->resourceUnitStatus[i];
+        //only process resource unit allocated or pre-allocated to node who sends this FI
+        if((pResourceUnitStatus->busy > 0) && (pResourceUnitStatus->srcNodeId == nodeIdOfFI)){
+            u8 localTxDst;
+
+            pResourceUnitStatusLocal = &frameResourceInfos.resourceUnitStatus[i];
+            localTxDst = getLocalTxDstNode(i);
+
+            if((localTxDst != 0) && isExposedResourceReusable(i,localTxDst)){
+                continue;
+            }
+            if((pResourceUnitStatusLocal->dstNodeId == myNodeId) &&
+               (pResourceUnitStatus->dstNodeId != myNodeId)){
+                continue;
+            }
+
+            if((pResourceUnitStatus->busy == 2) || (pResourceUnitStatusLocal->busy == 0)){
+                pResourceUnitStatusLocal->busy = pResourceUnitStatus->busy;
+                pResourceUnitStatusLocal->srcNodeId = pResourceUnitStatus->srcNodeId;
+                pResourceUnitStatusLocal->dstNodeId = pResourceUnitStatus->dstNodeId;
+                pResourceUnitStatusLocal->ptpFlag = (pResourceUnitStatus->dstNodeId == myNodeId) ? 1 : 0;
+            }
+        }
+
+    }
+}
+
+/**
+  ****************************************************************************************
+  * @brief update frame infomation structure of local node when next FI sending moment is arriving
+  *        
+  * @param[in] void
+  *
+  * @return void
+  * 
+  * @note   subfuncion called by update_frameInfomation
+  ****************************************************************************************
+  */
+void update_frameInformation_befSendFI()
+{
+    //step 1: detect allocated resources conflict
+    detect_resource_conflict();
+
+    //step 2: confirm pre-allocated resource 
+    confirm_preAllocate_resource();
+
+    //step 3: pre-allocated new resource for each ptp link based on band demand 
+    //        reported from MAC layer
+    preAllocate_new_resource();
+}
+
+
+/**
+  ****************************************************************************************
+  * @brief detect resource allocation conflict
+  *        
+  * @param[in] void
+  *
+  * @return void
+  * 
+  * @note   called when FI will be send immediately
+  ****************************************************************************************
+  */
+void detect_resource_conflict()
+{
+    int i,j;
+    u32 ptpLinkValidMap;
+    u32 resourceOfUsedMap;
+#ifdef SUPPORT_PTP_OPTIMIZE
+    resourceAllocateStatus_t * pResourceAllocateStatus;
+#endif
+    bandInfosOfLink_t *        pBandInfosOfLink;
+    BOOL  isConflict;
+    int   resourceCnt;
+    u8 myNodeId = get_own_node_id();
+    u8 dstNodeId;            
+    //detect resource conflict of every ptp link
+    ptpLinkValidMap = bandInfosOfLocalNode.ptpLinkValidMap;
+    for(i = 0; i < MAX_NODE_NUM; i++){
+        //judge whether ptp link exit
+        if((i != (myNodeId - 1)) && ((ptpLinkValidMap & (1UL << i)) != 0)){
+            pBandInfosOfLink  = &bandInfosOfLocalNode.bandInfosOfLink[i];
+            resourceOfUsedMap = pBandInfosOfLink->resourceOfUsedMap;
+            dstNodeId = pBandInfosOfLink->dstNodeId;
+            
+            resourceCnt = 0;
+            for(j = 0; j < resourceUnitNum; j++){
+                //judge whether resource unit has allocated to local node
+                if((resourceOfUsedMap & (1UL << j)) != 0) {
+                    resourceCnt += 1;
+
+#ifdef SUPPORT_PTP_OPTIMIZE
+                    //get resource allocation information from resourceAllocateTable which
+                    //contains all one-hop FI
+                    pResourceAllocateStatus = &resourceAllocateTable[j];
+#endif
+
+#ifdef SUPPORT_PTP_OPTIMIZE   //support ptp resource allocation opimization                    
+                    ifConflict = ((!((pResourceAllocateStatus->busy == 2) && (pResourceAllocateStatus->ptpNodeMap & (~(1UL << (dstNodeId-1)))))) ...
+                                 && (!((pResourceAllocateStatus->busy == 2) && (pResourceAllocateStatus->nodeIdFromDstFi != myNodeId))));
+#else
+                    isConflict = !isExposedResourceReusable(j,dstNodeId);
+#endif 
+                    //
+                 if(isConflict){   //resource conflict happened
+
+                        //delete conflicting resource from resource allocation table of local node
+                        pBandInfosOfLink->grantedResourceUnitNum -= 1;
+                        //assert(pBandInfosOfLink->grantedResourceUnitNum >= 0);
+                        if(pBandInfosOfLink->grantedResourceUnitNum < 0){
+                            plLog(ERR,"%s,%s:pBandInfosOfLink->grantedResourceUnitNum(%d) is less than 0",__FILE__,__FUNCTION__,(unsigned int)(pBandInfosOfLink->grantedResourceUnitNum)); 
+                        }
+
+                        pBandInfosOfLink->resourceOfUsedMap &= (~(1UL << j));
+
+                        //update FI resource status
+                        if(frameResourceInfos.resourceUnitStatus[j].srcNodeId == myNodeId){
+                            frameResourceInfos.resourceUnitStatus[j].busy = 0;
+                            frameResourceInfos.resourceUnitStatus[j].ptpFlag = 0;
+                            frameResourceInfos.resourceUnitStatus[j].srcNodeId = 0;
+                            frameResourceInfos.resourceUnitStatus[j].dstNodeId = 0;
+                        }
+                    }
+
+                }
+            }
+
+            //update ptp link validation
+            if(pBandInfosOfLink->waitingForGrantResourceUnitNum > 0 || pBandInfosOfLink->grantedResourceUnitNum > 0){
+                bandInfosOfLocalNode.ptpLinkValidMap |= (1UL << (dstNodeId-1));
+            }else{
+                bandInfosOfLocalNode.ptpLinkValidMap &= (~(1UL << (dstNodeId-1)));
+            }
+        }
+    }
+
+}
+
+
+/**
+  ****************************************************************************************
+  * @brief confirm pre-allocated resource
+  *        
+  * @param[in] void
+  *
+  * @return void
+  * 
+  * @note   called when FI will be send immediately
+  ****************************************************************************************
+  */
+void confirm_preAllocate_resource()
+{
+    int i,j;
+    u32 ptpLinkValidMap;
+    u32 resourceOfWaitUsedMap;
+    resourceAllocateStatus_t * pResourceAllocateStatus;
+    bandInfosOfLink_t *        pBandInfosOfLink;
+    BOOL  isSuccess;
+    int   resourceCnt;
+    u8 myNodeId = get_own_node_id();
+    u8 dstNodeId;           
+    //confirm preallocated resource of every ptp link
+    ptpLinkValidMap = bandInfosOfLocalNode.ptpLinkValidMap;
+    for(i = 0; i < MAX_NODE_NUM; i++){
+        //judge whether ptp link exit
+        if((i != (myNodeId - 1)) && ((ptpLinkValidMap & (1UL << i)) != 0)){
+            pBandInfosOfLink      = &bandInfosOfLocalNode.bandInfosOfLink[i];
+            resourceOfWaitUsedMap = pBandInfosOfLink->resourceOfWaitUsedMap;
+            dstNodeId = pBandInfosOfLink->dstNodeId;
+            
+            resourceCnt = 0;
+            for(j = 0; j < resourceUnitNum; j++){
+                //judge whether resource unit has pre-allocated to local node
+                if((resourceOfWaitUsedMap & (1UL << j)) != 0) {
+                    resourceCnt += 1;
+
+                    //get resource allocation information from resourceAllocateTable which
+                    //contains all one-hop FI
+                    pResourceAllocateStatus = &resourceAllocateTable[j];
+                    
+
+#ifdef SUPPORT_PTP_OPTIMIZE   //support ptp resource allocation opimization                    
+                    isSuccess = ((!((pResourceAllocateStatus->busy > 0) && (pResourceAllocateStatus->ptpNodeMap & (~(1UL << (dstNodeId-1)))))) ...
+                                 && (!((pResourceAllocateStatus->busy > 2) && (pResourceAllocateStatus->nodeIdFromDstFi != myNodeId))));
+#else
+                    isSuccess = ((pResourceAllocateStatus->nodeId == myNodeId) &&
+                                 (pResourceAllocateStatus->twoHopNodeMap == 0)) ||
+                                isExposedResourceReusable(j,dstNodeId);
+#endif 
+                    //
+                    if(isSuccess){   //confirm pre-allocate resource
+
+                        //add confirmed pre-allocated resource to allocated resource table
+                        pBandInfosOfLink->grantedResourceUnitNum += 1;
+
+                        //assert((pBandInfosOfLink->resourceOfUsedMap & (1UL << j)) == 0); //pre-allocated resource mustn't be allocated before
+                        if((pBandInfosOfLink->resourceOfUsedMap & (1UL << j)) != 0){
+                            plLog(ERR,"%s,%s:pBandInfosOfLink->resourceOfUsedMap[%d bit] is not equal to 0",__FILE__,__FUNCTION__,j); 
+                        }
+                        pBandInfosOfLink->resourceOfUsedMap |= ((1UL << j));
+
+                        //update FI resource status 
+                        frameResourceInfos.resourceUnitStatus[j].busy = 2;
+                        frameResourceInfos.resourceUnitStatus[j].ptpFlag = 0;
+                        frameResourceInfos.resourceUnitStatus[j].srcNodeId = myNodeId;
+                        frameResourceInfos.resourceUnitStatus[j].dstNodeId = dstNodeId;
+
+                    }else{           //pre-allocated resource conflict
+                        frameResourceInfos.resourceUnitStatus[j].busy = 0;
+                        frameResourceInfos.resourceUnitStatus[j].ptpFlag = 0;
+                        frameResourceInfos.resourceUnitStatus[j].srcNodeId = 0;
+                        frameResourceInfos.resourceUnitStatus[j].dstNodeId = 0;
+                    }
+
+                }
+            }
+            //number of allocated resouce must be equal to grantedResourceUnitNum
+            //assert(resourceCnt == pBandInfosOfLink->waitingForGrantResourceUnitNum);
+            if(resourceCnt!= pBandInfosOfLink->waitingForGrantResourceUnitNum){
+                plLog(ERR,"%s,%s:resourceCnt(%d) is not equal to pBandInfosOfLink->waitingForGrantResourceUnitNum(%d)",__FILE__,__FUNCTION__,resourceCnt,(unsigned int)(pBandInfosOfLink->waitingForGrantResourceUnitNum)); 
+            }
+
+            //clear pre-allocated resource information after confirming
+            pBandInfosOfLink->waitingForGrantResourceUnitNum = 0;
+            pBandInfosOfLink->resourceOfWaitUsedMap = 0;
+
+            //update ptp link validation
+            if(pBandInfosOfLink->waitingForGrantResourceUnitNum > 0 || pBandInfosOfLink-> grantedResourceUnitNum > 0){
+                bandInfosOfLocalNode.ptpLinkValidMap |= (1UL << (dstNodeId-1));
+            }else{
+                bandInfosOfLocalNode.ptpLinkValidMap &= (~(1UL << (dstNodeId-1)));
+            }
+        }
+    }
+}
+
+/**
+  ****************************************************************************************
+  * @brief pre-allocate resource to local node when demand larger than allocated
+  *        
+  * @param[in] void
+  *
+  * @return void
+  * 
+  * @note   called when FI will be send immediately,but must run detect_resource_conflict()
+  *         confirm_preAllocate_resource() firstly
+  ****************************************************************************************
+  */
+void preAllocate_new_resource()
+{
+    int i;
+    bandInfosOfLink_t *        pBandInfosOfLink;
+    localNodeInfos_t *         pLocalNodeInfo;
+    bandDemandInfos_t*         pBandDemandInfos;
+    u8 myNodeId = get_own_node_id();
+    u8 linkId;
+    u8 totalDemandNum;
+    u8 grantedNum;
+    u8 waitingNum;
+    u8 allocatedTotal;
+    s16 demandDiff;
+    u8 number;
+    u8 startPos;
+    u32 oneHopMap = get_neighbour_list()->nListFor1HopMap;
+
+    pLocalNodeInfo = get_local_node_infos();
+
+    //in order to guarantee the allocating fairness
+    //to all ptp links, initial value of linkId should be random
+    linkId = 0;    //Currently set to 0 to facilitate debugging
+
+    for(i = 0; i < MAX_NODE_NUM; i++){
+        
+        if(linkId != (myNodeId - 1)){   //valid linkId
+            /* Mesh: only allocate/release resources toward one-hop neighbors. */
+            if((oneHopMap & (1UL << linkId)) != 0)
+            {
+                pBandDemandInfos = &pLocalNodeInfo->dataSfDemand[linkId];  //band demand information
+                pBandInfosOfLink = &bandInfosOfLocalNode.bandInfosOfLink[linkId]; //actual band allocation information
+
+                totalDemandNum =  pBandDemandInfos->totalDemandDataSfNum;
+                grantedNum     =  pBandInfosOfLink->grantedResourceUnitNum;
+                waitingNum     =  pBandInfosOfLink->waitingForGrantResourceUnitNum;
+                allocatedTotal =  grantedNum + waitingNum;
+
+#if (FIDBG_NODE2_MIN_TX_RU > 0)
+                /* slave's link to node1: keep a minimum TX allocation for
+                   uplink data + ARQ feedback (test knob) */
+                if((myNodeId == 2) && (linkId == 0) &&
+                   (totalDemandNum < FIDBG_NODE2_MIN_TX_RU)){
+                    totalDemandNum = FIDBG_NODE2_MIN_TX_RU;
+                }
+                /* master: leave room for the slave's forced TX RUs */
+                if(myNodeId == 1){
+                    u8 cap = (resourceUnitNum > FIDBG_NODE2_MIN_TX_RU) ?
+                             (u8)(resourceUnitNum - FIDBG_NODE2_MIN_TX_RU) : 0;
+                    if(totalDemandNum > cap){
+                        totalDemandNum = cap;
+                    }
+                }
+#endif
+
+                demandDiff = (s16)totalDemandNum - (s16)allocatedTotal;
+
+                // FIDBG: per-link alloc decision snapshot
+                if (totalDemandNum != 0 || allocatedTotal != 0)
+                {
+                    plLog(INF, "FIDBG preAlloc: link node%d demand=%u alloc=%u diff=%d\r\n",
+                        linkId+1, totalDemandNum, allocatedTotal, demandDiff);
+                }
+
+#if (FIDBG_NODE2_MIN_TX_RU > 0)
+                if((myNodeId == 2) && (linkId == 0) &&
+                   (allocatedTotal < FIDBG_NODE2_MIN_TX_RU)){
+                    /* add the missing slave TX RUs immediately instead of the
+                       1/2-RU demand-jitter ramp */
+                    number = (u8)(FIDBG_NODE2_MIN_TX_RU - allocatedTotal);
+                    plLog(INF, "FIDBG node2 min TX: alloc=%u add=%u\r\n",
+                          allocatedTotal, number);
+                    search_available_resource(linkId+1, 0, number,
+                                              FIDBG_NODE2_TX_STRIDE);
+                }else
+#endif
+                if((totalDemandNum > 0) && (allocatedTotal == 0)){
+                    number = totalDemandNum;
+                    if(number > DEMAND_JITTER_BACKLOG_MAX_STEP){
+                        number = DEMAND_JITTER_BACKLOG_MAX_STEP;
+                    }
+                    startPos = 0;
+                    search_available_resource(linkId+1, startPos, number, 1);
+                }else if((totalDemandNum == 0) && (allocatedTotal > 0)){
+                    release_resource_with_jitter(linkId+1, allocatedTotal);
+                }else if(demandDiff > DEMAND_JITTER_BACKLOG_THRESH){
+                    //backlog mode: demand significantly exceeds current allocation,
+                    //increase faster to clear accumulated data in MAC buffer
+                    number = (u8)demandDiff;
+                    if(number > DEMAND_JITTER_BACKLOG_MAX_STEP){
+                        number = DEMAND_JITTER_BACKLOG_MAX_STEP;
+                    }
+                    startPos = 0;
+                    search_available_resource(linkId+1, startPos, number, 1);
+                }else if(demandDiff > DEMAND_JITTER_HYSTERESIS){
+                    //normal hysteresis mode: demand slightly exceeds current allocation,
+                    //increase slowly to keep allocation stable
+                    number = (u8)(demandDiff - DEMAND_JITTER_HYSTERESIS);
+                    if(number > DEMAND_JITTER_MAX_STEP){
+                        number = DEMAND_JITTER_MAX_STEP;
+                    }
+                    startPos = 0;
+                    search_available_resource(linkId+1, startPos, number, 1);
+                }else if(demandDiff < -DEMAND_JITTER_HYSTERESIS){
+                    //demand is smaller than current allocation, release resource
+                    number = (u8)(-demandDiff - DEMAND_JITTER_HYSTERESIS);
+                    if(number > DEMAND_JITTER_MAX_STEP){
+                        number = DEMAND_JITTER_MAX_STEP;
+                    }
+                    release_resource_with_jitter(linkId+1, number);
+                }
+                //else: demand is within hysteresis margin, keep current allocation stable
+
+                update_bandDemand_localNodeBase(linkId+1);
+            }
+        }
+
+
+        linkId += 1;
+        if(linkId == MAX_NODE_NUM){
+            linkId = 0;
+        }
+    }
+
+}
+
+#if (FIDBG_NODE2_MIN_TX_RU > 0)
+/* The RUs reserved for the slave's uplink/feedback.  Node1 skips them when it
+ * builds its own allocation, so they stay free for node2; the base/stride
+ * match node2's search order and spread the RUs across the 80ms period. */
+static BOOL fidbg_is_node2_reserved_ru(u8 resourceIdx)
+{
+    u8 k;
+    for(k = 0; k < FIDBG_NODE2_MIN_TX_RU; k++){
+        u8 ru = (u8)((FIDBG_NODE2_TX_BASE + (u16)k * FIDBG_NODE2_TX_STRIDE) % resourceUnitNum);
+        if(resourceIdx == ru){
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+#endif
+
+/**
+  ****************************************************************************************
+  * @brief search new available resource 
+  *        
+  * @param[in] u8 startPos:  the first resource begin to search
+  * @param[in] u8 number:    the number of resource need to search
+  * @param[in] u8 dstNodeId: the destination Ndoe id of point to point link
+  * @param[in] u32 * resourceMap:  resource Map which indicate 
+  *
+  * @return u8:  the number of actual allocated resource
+  * 
+  * @note   called when FI will be send immediately,but must run detect_resource_conflict()
+  *         confirm_preAllocate_resource() firstly
+  ****************************************************************************************
+  */
+u8 search_available_resource(u8 dstNodeId, u8 startPos, u8 number, u8 stride)
+{
+    u8 preAllocatedNum;
+    int i;
+    resourceAllocateStatus_t * pResourceAllocateStatus;
+    bandInfosOfLink_t        * pBandInfosOfLink;
+    u8  resourceIdx;
+    u8  baseIdx;
+    BOOL isAvailable;
+    u8  myNodeId;
+    u32 resourceMap;
+
+    //assert((startPos < resourceUnitNum) && (number > 0));
+    if((startPos >= resourceUnitNum) || (number == 0)){
+        plLog(ERR,"%s,%s:startPos(%d) >= resourceUnitNum(%d) || number(%d) == 0",__FILE__,__FUNCTION__,(unsigned int)startPos,(unsigned int)resourceUnitNum,(unsigned int)number); 
+    }
+
+    //initiliazation
+    preAllocatedNum = 0;
+    resourceMap     = 0;
+    myNodeId        = get_own_node_id();
+
+    //spread search start position across RUs based on source/destination node ids
+    //to avoid all nodes scanning from RU 0 and clustering on the same resources
+    baseIdx = (u8)((myNodeId * 17U + dstNodeId * 7U) % (u8)resourceUnitNum);
+    if(stride == 0){
+        stride = 1;
+    }
+
+    //search each resource unit and judge whether it's available for local node
+    for(i = 0; i < resourceUnitNum; i++){
+        resourceIdx = (u8)(((u16)baseIdx + (u16)i * stride) % resourceUnitNum);
+        pResourceAllocateStatus = &resourceAllocateTable[resourceIdx];
+
+        /* never re-select an RU already granted/pre-granted to myself: it is
+        already counted in the link's allocatedTotal, and re-selecting it
+        would double-count the grant and demote busy 2->1 */
+        if((pResourceAllocateStatus->busy > 0) &&
+           (pResourceAllocateStatus->nodeId == myNodeId)){
+            isAvailable = FALSE;
+        }
+        else
+        //judge whether the resource is available
+#ifdef SUPPORT_PTP_OPTIMIZE   //support ptp resource allocation opimization
+        isAvailable = (pResourceAllocateStatus->ptpNodeMap == 0) && ...  //condition 1: all 1hop not receive information on this resource
+                      ((pResourceAllocateStatus->reportFiNodeMap & (1UL << (dstNodeId-1))) == 0); //condition 2: all 1hop neighbor of detination node not occupy this resoruce
+        //free resource is also available 
+        isAvailable = isAvailable || (pResourceAllocateStatus->busy == 0);
+#else
+        isAvailable = ((pResourceAllocateStatus->busy == 0) &&
+                       (pResourceAllocateStatus->twoHopNodeMap == 0)) ||
+                      isExposedResourceReusable(resourceIdx,dstNodeId);
+#endif  
+#if (FIDBG_NODE2_MIN_TX_RU > 0)
+        /* master: leave the slave's reserved TX RUs free */
+        if((myNodeId == 1) && (dstNodeId == 2) &&
+           fidbg_is_node2_reserved_ru(resourceIdx)){
+            isAvailable = FALSE;
+        }
+#endif
+        if(isAvailable){
+            resourceMap = resourceMap | (1UL << resourceIdx);
+
+            //update FI resource status
+            frameResourceInfos.resourceUnitStatus[resourceIdx].busy    = 1;
+            frameResourceInfos.resourceUnitStatus[resourceIdx].ptpFlag = 0;
+            frameResourceInfos.resourceUnitStatus[resourceIdx].srcNodeId = myNodeId;
+            frameResourceInfos.resourceUnitStatus[resourceIdx].dstNodeId = dstNodeId;
+
+            //update resource allocate table
+            pResourceAllocateStatus->busy = 1;
+            pResourceAllocateStatus->newFlag = 1;
+            pResourceAllocateStatus->nodeId  = myNodeId;
+            pResourceAllocateStatus->ptpNodeMap = 0;
+            pResourceAllocateStatus->nodeIdFromDstFi = 0;
+            pResourceAllocateStatus->reportFiNodeMap |= (1UL << (myNodeId - 1));
+
+            preAllocatedNum = preAllocatedNum + 1;
+            if(preAllocatedNum == number){
+                break;
+            }
+        } 
+
+    }
+
+    //update band alloation information of local node
+    pBandInfosOfLink = &bandInfosOfLocalNode.bandInfosOfLink[dstNodeId-1];
+    pBandInfosOfLink->waitingForGrantResourceUnitNum = preAllocatedNum;
+    pBandInfosOfLink->resourceOfWaitUsedMap          = resourceMap;
+
+    plLog(INF, "FIDBG search: dst=%d want=%d got=%d map=0x%lx\r\n",
+        dstNodeId, number, preAllocatedNum, resourceMap);
+
+    if(pBandInfosOfLink->waitingForGrantResourceUnitNum > 0 || pBandInfosOfLink-> grantedResourceUnitNum > 0){
+        bandInfosOfLocalNode.ptpLinkValidMap |= (1UL << (dstNodeId-1));
+    }else{
+        bandInfosOfLocalNode.ptpLinkValidMap &= (~(1UL << (dstNodeId-1)));
+    }
+
+    return preAllocatedNum;
+
+}
+
+/**
+  ****************************************************************************************
+  * @brief release resource with jitter suppression.
+  *        Try to cancel waiting (pre-allocated) resources first, then release granted ones.
+  *        
+  * @param[in] u8 number:    the number of resource need to release,must be large than 0
+  * @param[in] u8 dstNodeId: the destination Ndoe id of point to point link
+  *
+  * @return void
+  * 
+  * @note   called only by preAllocate_new_resource() to enforce demand jitter hysteresis
+  ****************************************************************************************
+  */
+static void release_resource_with_jitter(u8 dstNodeId, u8 number)
+{
+    int i;
+    u8 releasedNum;
+    bandInfosOfLink_t *        pBandInfosOfLink;
+    resourceAllocateStatus_t * pResourceAllocateStatus;
+    u32 *                      pResourceMap;
+
+    pBandInfosOfLink = &bandInfosOfLocalNode.bandInfosOfLink[dstNodeId-1];
+    releasedNum = 0;
+
+    //step 1: cancel waiting (pre-allocated) resources first
+    pResourceMap = &pBandInfosOfLink->resourceOfWaitUsedMap;
+    for(i = 0; (i < resourceUnitNum) && (releasedNum < number); i++){
+        if((*pResourceMap & (1UL << i)) > 0){
+            pResourceAllocateStatus = &resourceAllocateTable[i];
+
+            //clear from waiting map
+            *pResourceMap &= ~(1UL << i);
+            pBandInfosOfLink->waitingForGrantResourceUnitNum -= 1;
+
+            //update FI resource status
+            frameResourceInfos.resourceUnitStatus[i].busy    = 0;
+            frameResourceInfos.resourceUnitStatus[i].ptpFlag = 0;
+            frameResourceInfos.resourceUnitStatus[i].srcNodeId = 0;
+            frameResourceInfos.resourceUnitStatus[i].dstNodeId = 0;
+
+            //update resource allocate table
+            pResourceAllocateStatus->busy = 0;
+            pResourceAllocateStatus->newFlag = 0;
+            pResourceAllocateStatus->nodeId  = 0;
+            pResourceAllocateStatus->ptpNodeMap = 0;
+            pResourceAllocateStatus->nodeIdFromDstFi = 0;
+            pResourceAllocateStatus->reportFiNodeMap = 0;
+            pResourceAllocateStatus->twoHopNodeMap = 0;
+
+            releasedNum += 1;
+        }
+    }
+
+    //step 2: if still need release, release granted resources
+    if(releasedNum < number){
+        release_granted_resource(dstNodeId, number - releasedNum);
+    }
+}
+
+/**
+  ****************************************************************************************
+  * @brief release granted resource 
+  *        
+  * @param[in] u8 number:    the number of resource need to release,must be large than 0
+  * @param[in] u8 dstNodeId: the destination Ndoe id of point to point link
+  *
+  * @return void
+  * 
+  * @note   
+  *         
+  ****************************************************************************************
+  */
+void release_granted_resource(u8 dstNodeId,u8 number)
+{
+    int i;
+    int hasDeletedNum;
+    bandInfosOfLink_t        * pBandInfosOfLink;
+    resourceAllocateStatus_t * pResourceAllocateStatus;
+    u32  resourceOfUsedMap;     
+    pBandInfosOfLink = &bandInfosOfLocalNode.bandInfosOfLink[dstNodeId-1]; 
+    resourceOfUsedMap= pBandInfosOfLink->resourceOfUsedMap;
+
+    //
+    //assert((number <= pBandInfosOfLink->grantedResourceUnitNum) && (number > 0));
+    if((number > pBandInfosOfLink->grantedResourceUnitNum) || (number == 0)){
+        plLog(ERR,"%s,%s:number(%d) > pBandInfosOfLink->grantedResourceUnitNum(%d) || number(%d) == 0",__FILE__,__FUNCTION__,number,(unsigned int)(pBandInfosOfLink->grantedResourceUnitNum),(unsigned int)number); 
+    }
+
+    hasDeletedNum = 0;
+    for(i = 0; i < resourceUnitNum; i++){
+         pResourceAllocateStatus = &resourceAllocateTable[i];
+
+        if((resourceOfUsedMap & (1UL << i)) > 0){
+            //release this resource
+            pBandInfosOfLink->resourceOfUsedMap &= (~(1UL << i));
+            pBandInfosOfLink->grantedResourceUnitNum -= 1;
+
+            //update FI resource status
+            frameResourceInfos.resourceUnitStatus[i].busy    = 0;
+            frameResourceInfos.resourceUnitStatus[i].ptpFlag = 0;
+            frameResourceInfos.resourceUnitStatus[i].srcNodeId = 0;
+            frameResourceInfos.resourceUnitStatus[i].dstNodeId = 0;
+
+            //update resource allocate table
+            pResourceAllocateStatus->busy = 0;
+            pResourceAllocateStatus->newFlag = 0;
+            pResourceAllocateStatus->nodeId  = 0;
+            pResourceAllocateStatus->ptpNodeMap = 0;
+            pResourceAllocateStatus->nodeIdFromDstFi = 0;
+            pResourceAllocateStatus->reportFiNodeMap = 0;
+
+            hasDeletedNum += 1;
+            if(hasDeletedNum == number){   //has released enough resource
+                break;
+            }
+        }
+    }
+
+    //update band alloation information of local node
+    if(pBandInfosOfLink->waitingForGrantResourceUnitNum > 0 || pBandInfosOfLink-> grantedResourceUnitNum > 0){
+        bandInfosOfLocalNode.ptpLinkValidMap |= (1UL << (dstNodeId-1));
+    }else{
+        bandInfosOfLocalNode.ptpLinkValidMap &= (~(1UL << (dstNodeId-1)));
+    }
+}
+
+static void schedule_fi_control_sf(void)
+{
+    sf_schdl_t (*sfSchdlPtr)[10] = &(get_local_node_infos()->sfAssignMap[0]);
+    u8 curRf = get_local_node_infos()->radioFrame;
+    int frameIdx;
+    int k;
+
+    /* Release an armed cell that is already behind the current frame: its TX
+       slot was missed (finish indication lost) and keeping it armed would
+       block the next period forever. */
+    for(frameIdx = 0; frameIdx < 32; frameIdx++){
+        if(sfSchdlPtr[frameIdx][NW_MESH_SF0_NUM].action == SF_TX_CTRL_DATA){
+            if((u8)frameIdx >= curRf){               
+                return;
+            }
+            sfSchdlPtr[frameIdx][NW_MESH_SF0_NUM].action = SF_TX_DATA;
+        }
+    }
+    /* Arm the NEAREST own control cell at/after the current frame, so that one
+       FI is transmitted in EVERY allocation period (8 frames).  The previous
+       implementation always armed the lowest frame index (rf2 for node1, rf3
+       for node2, ...), which is only reached once per 32-frame superframe; the
+       peers then had no fresh FI for 3 of the 4 allocation periods and their
+       data RX schedule was wiped (observed RX/TX = 1/4). */
+    for(k = 0; k < 32; k++){
+        frameIdx = (curRf + k) % 32;
+        sf_schdl_t *pSf = &sfSchdlPtr[frameIdx][NW_MESH_SF0_NUM];
+        if((pSf->action == SF_TX_DATA) && (pSf->nodeId == 0xff)){
+            pSf->action = SF_TX_CTRL_DATA;
+            return;
+        }
+    }
+    plLog(ERR,"%s,%s:no control subframe available for FI",__FILE__,__FUNCTION__);
+
+}
+/**
+  ****************************************************************************************
+  * @brief send frame information,include(1)make frame information message(2)send FI to MAC layer
+  *        
+  * @param[in] void
+  *
+  * @return u32:1:SUCC 0:FLASE
+  * 
+  * @note   
+  *         
+  ****************************************************************************************
+  */
+ BOOL send_frameInformation()
+ {
+    u8* ppmsgBody = TX_NULL;
+    ctrl_msg_t * pSduBody;
+    u32 status;
+    frameResourceInfos_t fi;
+
+    /* !step 1: make frame information message */
+
+    //apply for memory space for FI message
+	status = osalBlockGetApi((void **)&ppmsgBody, SDU_BLOCK, (sizeof(ctrl_msg_t) + sizeof(RX_NW_BANDWIDTH_FI_RX_IND_MSG_S) + 1), 0, __func__,__LINE__);
+    if(status){
+        return FALSE;
+    }
+    //update FI message parameters
+    pSduBody = (ctrl_msg_t *)ppmsgBody;
+    pSduBody->msg_type = NW_BANDWIDTH_FI;
+    memcpy(&fi,&frameResourceInfos,sizeof(fi));
+
+    //fill 2-hop bitmap: for each RU, broadcast the set of 1-hop neighbors we heard occupying it
+    {
+        int idx;
+        for(idx = 0; idx < resourceUnitNum; idx++){
+            fi.twoHopBitmap[idx] = resourceAllocateTable[idx].reportFiNodeMap;
+        }
+    }
+    memcpy(pSduBody->msgbody,&fi,sizeof(fi));
+
+    /* !step 2: send FI to MAC layer */
+    put_ctlmsg_inbuff(NW_BANDWIDTH_FI, pSduBody, CTRL_MSG_SIZE(RX_NW_BANDWIDTH_FI_RX_IND_MSG_S));
+    get_local_node_infos()->ctrlDataTxByte += CTRL_MSG_SIZE(RX_NW_BANDWIDTH_FI_RX_IND_MSG_S);
+    plLog(INF, "FIDBG: FI queued to MAC, len=%d ctrlDataTxByte=%d\r\n",
+        CTRL_MSG_SIZE(RX_NW_BANDWIDTH_FI_RX_IND_MSG_S),
+        get_local_node_infos()->ctrlDataTxByte);
+    schedule_fi_control_sf();
+
+    return TRUE;
+ }
+/**
+  ****************************************************************************************
+  * @brief update band demand information in local node base structure
+  *        
+  * @param[in] u8 dstNodeId: the destination Node id of point to point link
+  *
+  * @return void
+  * 
+  * @note   
+  *         
+  ****************************************************************************************
+  */
+void update_bandDemand_localNodeBase(u8 dstNodeId) 
+{
+    localNodeInfos_t *         pLocalNodeInfo;
+    bandDemandInfos_t*         pBandDemandInfos;
+    bandInfosOfLink_t        * pBandInfosOfLink;
+
+    //get band demand of link whoes destination id is dstNodeId from local node base
+    pLocalNodeInfo   = get_local_node_infos();
+    pBandDemandInfos = &pLocalNodeInfo->dataSfDemand[dstNodeId-1];
+
+    //update band demand information
+    pBandInfosOfLink = &bandInfosOfLocalNode.bandInfosOfLink[dstNodeId-1]; 
+    pBandDemandInfos->grantedDataSfNum = pBandInfosOfLink->grantedResourceUnitNum;
+    pBandDemandInfos->waitingForGrantDataSfNum = pBandInfosOfLink->waitingForGrantResourceUnitNum;
+
+}
+
+
+/**
+  ****************************************************************************************
+  * @brief initialize resource allocation table
+  *        
+  * @param[in] void
+  *
+  * @return void
+  * 
+  * @note  called immediately after current FI has send
+  *         
+  ****************************************************************************************
+  */
+void init_resourceAllocateTable()
+{
+    int i;
+    int linkId;
+    u32 ptpLinkValidMap;
+    u8  myNodeId;
+    //u8  grantedNum;
+    //u8  preGrantedNum;
+    resourceAllocateStatus_t* pResourceAllocateStatus;
+    bandInfosOfLink_t*        pBandInfosOfLink;       
+    ptpLinkValidMap = bandInfosOfLocalNode.ptpLinkValidMap;
+    myNodeId        = get_own_node_id();
+    memset(resourceLinkReports,0,sizeof(resourceLinkReports));
+    //grantedNum      = 0;
+    //preGrantedNum   = 0;
+    
+    //each resource is processed one bye one
+    for(i = 0; i < resourceUnitNum; i++){
+
+        //step 1: get one resource
+        pResourceAllocateStatus = &resourceAllocateTable[i];
+
+        //step 2: clear resoruce parameters 
+        pResourceAllocateStatus->busy = 0;
+        pResourceAllocateStatus->newFlag = 0;
+        pResourceAllocateStatus->nodeId = 0;
+        pResourceAllocateStatus->ptpNodeMap = 0;
+        pResourceAllocateStatus->reportFiNodeMap = 0;
+        pResourceAllocateStatus->nodeIdFromDstFi = 0;
+        pResourceAllocateStatus->twoHopNodeMap = 0;
+
+        //step 3: judge whether it has granted or pre-granted to local node,if it is,update resourceAllocateTable
+        for(linkId = 0; linkId < MAX_NODE_NUM; linkId++){  //process each ptpLink
+            //judge ptpLink is exist
+            if((ptpLinkValidMap & (1UL << linkId)) > 0){
+
+                pBandInfosOfLink = &bandInfosOfLocalNode.bandInfosOfLink[linkId];
+                //judge whether it is a granted resource
+                if((pBandInfosOfLink->resourceOfUsedMap & (1UL << i)) > 0){
+                    //it's a granted resource,update resourceAllocateTable
+                    pResourceAllocateStatus->busy = 2;
+                    pResourceAllocateStatus->newFlag = 1;
+                    pResourceAllocateStatus->nodeId = myNodeId;
+                    pResourceAllocateStatus->nodeIdFromDstFi = 0;
+                    pResourceAllocateStatus->reportFiNodeMap |= (1UL << (myNodeId-1));
+                    //grantedNum += 1;
+                }else if((pBandInfosOfLink->resourceOfWaitUsedMap & (1UL << i)) > 0){
+                    //it's a pre-granted resource,update resourceAllocateTable
+                    pResourceAllocateStatus->busy = 1;
+                    pResourceAllocateStatus->newFlag = 1;
+                    pResourceAllocateStatus->nodeId = myNodeId;
+                    pResourceAllocateStatus->nodeIdFromDstFi = 0;
+                    pResourceAllocateStatus->reportFiNodeMap |= (1UL << (myNodeId-1));
+                    //preGrantedNum += 1;
+                }
+
+            }
+
+        }
+    }
+
+}
+
+/**
+  ****************************************************************************************
+  * @brief update resource allocation table of neighbor nodes which are in tow hop
+  *        
+  * @param[in] void *pMsg:  pointer of trigger message
+  * @param[in] u8   condition:  trigger condition
+  *                 condition = 0: trigger resource allocation updation when receive FI form neighbor node
+  *                 condition = 1: trigger resource allocation updation when next FI sending moment is arriving
+  *
+  * @return void
+  * 
+  * @note   
+  ****************************************************************************************
+  */
+void update_resourceAllocateTable(void *pMsg, u8 condition)
+{
+    switch(condition){
+    case 0:
+        update_resourceAllocateTable_rcvFI((frameResourceInfos_t *)pMsg);
+        break;
+    case 1:
+        update_resourceAllocateTable_befSendFI();
+        break;
+    default:
+        break;
+    }
+}
+
+/**
+  ****************************************************************************************
+  * @brief update resource allocation table when receive frame information from neighbor node,
+  *        
+  * @param[in] frameResourceInfo_t *pMsg:  pointer of FI from neighbor node
+  *
+  * @return void
+  * 
+  * @note   subfuncion called by update_resourceAllocateTable
+  ****************************************************************************************
+  */
+void update_resourceAllocateTable_rcvFI(frameResourceInfos_t *pMsg)
+{
+    u8  nodeIdOfFI;
+    u8  preLinkId;
+    u8  linkId;
+    BOOL isSuccess;
+    BOOL isPreSuccess;
+    u8  myNodeId = get_own_node_id();
+
+    int i;
+    u8  resourceNum;
+    resourceUnitStatus_t* pResourceUnitStatus;
+    resourceAllocateStatus_t* pResourceAllocateStatus;
+
+    nodeIdOfFI  = pMsg->nodeIdOfFI;
+    resourceNum = pMsg->resourceNum;
+
+    if((nodeIdOfFI == 0) || (nodeIdOfFI > MAX_NODE_NUM)){
+        return;
+    }
+    if(resourceNum > MAX_RESOURCE_UNIT_NUM){
+        resourceNum = MAX_RESOURCE_UNIT_NUM;
+    }
+
+    for(i = 0; i < resourceNum; i++){
+
+        pResourceUnitStatus = &pMsg->resourceUnitStatus[i];
+        if(pResourceUnitStatus->busy > 0){
+            resourceLinkReports[nodeIdOfFI - 1][i] = *pResourceUnitStatus;
+        }else{
+            memset(&resourceLinkReports[nodeIdOfFI - 1][i],0,sizeof(resourceUnitStatus_t));
+        }
+        //only process allocated or pre-allocated resource units in FI
+        if(pResourceUnitStatus->busy == 2){   // allocated resource in FI
+           
+            //get resource status from  resourceAllocateTable
+            pResourceAllocateStatus = &resourceAllocateTable[i];
+
+            //update the status of resource in resourceAllocateTable
+            pResourceAllocateStatus->busy = 2;
+            pResourceAllocateStatus->newFlag = 1;  
+
+            isSuccess    = isAllocatedResource(i, &linkId);
+            isPreSuccess = isPreAllocatedResource(i,&preLinkId);
+
+            if(isSuccess || isPreSuccess){
+                //for allocated or pre-allocated resource,if received FI indicate
+                //the owner of this resource is not the local node, then update the
+                //owner of this resource    
+                if(pResourceUnitStatus->srcNodeId != myNodeId){
+                    pResourceAllocateStatus->nodeId = pResourceUnitStatus->srcNodeId;
+                }
+
+                //for allocated or pre-allocated resource, if received FI is from the destination node
+                // of this resource,then set the nodeIdFromDstFi of this resource equal to srcNodeId 
+                //prameter of the corresponding resource in recevied FI
+                if((isSuccess && (nodeIdOfFI == linkId)) || (isPreSuccess && (nodeIdOfFI == preLinkId))){
+                    pResourceAllocateStatus->nodeIdFromDstFi = pResourceUnitStatus->srcNodeId;
+                }
+
+            }else{
+                pResourceAllocateStatus->nodeId = pResourceUnitStatus->srcNodeId;
+            }
+
+            pResourceAllocateStatus->reportFiNodeMap |= (1UL << (nodeIdOfFI - 1));
+            if(pResourceUnitStatus->ptpFlag == 1){
+                pResourceAllocateStatus->ptpNodeMap |= (1UL << (nodeIdOfFI - 1));
+            }
+
+                        
+        }else if(pResourceUnitStatus->busy == 1){ //pre-allocated resource in FI
+            
+            //get resource status from  resourceAllocateTable
+            pResourceAllocateStatus = &resourceAllocateTable[i];
+
+            //this resource in resourceAllocateTable has been occpied
+            if((pResourceAllocateStatus->busy > 0) && (pResourceAllocateStatus->newFlag == 1)){
+                
+                //if busy == 1 && resource has been pre-allocated to local node && received FI indicate
+                //the owner of this resource is not local node,then update the owner the resource in 
+                //resourceAllocateTable
+                isPreSuccess = isPreAllocatedResource(i,&preLinkId);
+                if(pResourceAllocateStatus->busy == 1){
+                    if(isPreSuccess && (pResourceUnitStatus->srcNodeId != myNodeId)){
+                        pResourceAllocateStatus->nodeId = pResourceUnitStatus->srcNodeId;
+                    }
+                }
+
+                pResourceAllocateStatus->reportFiNodeMap |= (1UL << (nodeIdOfFI - 1));
+
+                if(pResourceUnitStatus->ptpFlag == 1){
+                    pResourceAllocateStatus->ptpNodeMap |= (1UL << (nodeIdOfFI - 1));
+                }
+
+                //if resource has been pre-allocated to local node && received FI is from 
+                //the destination node of this resource,then set the nodeIdFromDstFi of this 
+                //resource equal to srcNodeId prameter of the corresponding resource in recevied FI
+                if(isPreSuccess && (nodeIdOfFI == preLinkId)){
+                    pResourceAllocateStatus->nodeIdFromDstFi = pResourceUnitStatus->srcNodeId;
+                }
+
+            }else if(pResourceAllocateStatus->newFlag == 0){  //this resource not occpied in resourceAllocateTable
+
+                pResourceAllocateStatus->busy = 1;
+                pResourceAllocateStatus->newFlag = 1;
+                pResourceAllocateStatus->nodeId  = pResourceUnitStatus->srcNodeId;
+                pResourceAllocateStatus->reportFiNodeMap |= (1UL << (nodeIdOfFI - 1));
+                if(pResourceUnitStatus->ptpFlag == 1){
+                    pResourceAllocateStatus->ptpNodeMap |= (1UL << (nodeIdOfFI - 1));
+                }
+            }
+        }
+
+    }
+
+    /* update 2-hop occupancy bitmap from neighbor's reported 1-hop view.
+     * Exclude the 1-hop sender and the local node to avoid self-conflict. */
+    {
+        u32 twoHopMap;
+        for(i = 0; i < resourceNum; i++){
+            pResourceAllocateStatus = &resourceAllocateTable[i];
+            twoHopMap = pMsg->twoHopBitmap[i]
+                      & ~(1UL << (nodeIdOfFI - 1))
+                      & ~(1UL << (myNodeId - 1));
+            if(twoHopMap != 0){
+                pResourceAllocateStatus->twoHopNodeMap |= twoHopMap;
+                pResourceAllocateStatus->newFlag = 1;
+            }
+        }
+    }
+}
+
+
+/**
+  ****************************************************************************************
+  * @brief judge whether current resource has allocated to local node
+  *        
+  * @param[in] u8 resourceIdx: the resource index
+  *
+  * @return BOOL:  1:YES  0:NO
+  *             
+  * 
+  * @note   
+  ****************************************************************************************
+  */
+BOOL isAllocatedResource(u8 resourceIdx, u8 *pLinkId)
+{
+    int i;
+    u32 ptpLinkValidMap;
+    BOOL judgeResult;
+    bandInfosOfLink_t* pBandInfosOfLink;
+    judgeResult = FALSE;
+    *pLinkId    = 0;
+    ptpLinkValidMap = bandInfosOfLocalNode.ptpLinkValidMap;
+
+    //search every ptp link and judge whether resource has allocated one of these links
+    for(i = 0; i < MAX_NODE_NUM; i++){
+        //ptp link is exist 
+        if((ptpLinkValidMap & (1UL << i)) > 0){
+            pBandInfosOfLink = &bandInfosOfLocalNode.bandInfosOfLink[i];
+            if((pBandInfosOfLink->resourceOfUsedMap & (1UL << resourceIdx)) > 0){
+                judgeResult = TRUE;
+                *pLinkId     = i+1;
+                break;
+            }
+        }
+    }
+    
+    return judgeResult;
+}
+
+/**
+  ****************************************************************************************
+  * @brief judge whether current resource has pre-allocated to local node
+  *        
+  * @param[in] u8 resourceIdx: the resource index
+  *
+  * @return BOOL:  1:YES  0:NO
+  *             
+  * 
+  * @note   
+  ****************************************************************************************
+  */
+BOOL isPreAllocatedResource(u8 resourceIdx,u8 *pLinkId)
+{
+    int i;
+    u32 ptpLinkValidMap;
+    BOOL judgeResult;
+    bandInfosOfLink_t* pBandInfosOfLink;
+    judgeResult = FALSE;
+    *pLinkId    = 0;
+    ptpLinkValidMap = bandInfosOfLocalNode.ptpLinkValidMap;
+
+    //search every ptp link and judge whether resource has pre-allocated one of these links
+    for(i = 0; i < MAX_NODE_NUM; i++){
+        //ptp link is exist 
+        if((ptpLinkValidMap & (1UL << i)) > 0){
+            pBandInfosOfLink = &bandInfosOfLocalNode.bandInfosOfLink[i];
+            if((pBandInfosOfLink->resourceOfWaitUsedMap & (1UL << resourceIdx)) > 0){
+                judgeResult = TRUE;
+                *pLinkId     = i+1;
+                break;
+            }
+        }
+    }
+    
+    return judgeResult;
+}
+
+/**
+  ****************************************************************************************
+  * @brief update resource allocation table when next FI sending moment is arriving
+  *        
+  * @param[in] void
+  *
+  * @return void
+  * 
+  * @note   subfuncion called by update_resourceAllocateTable
+  ****************************************************************************************
+  */
+
+void update_resourceAllocateTable_befSendFI()
+{
+    int i;
+    resourceAllocateStatus_t* pResourceAllocateStatus;
+
+    for(i = 0; i < resourceUnitNum; i++){
+        pResourceAllocateStatus =  &resourceAllocateTable[i];
+        if(pResourceAllocateStatus->newFlag == 0){
+            pResourceAllocateStatus->busy = 0;
+            pResourceAllocateStatus->nodeId = 0;
+            pResourceAllocateStatus->ptpNodeMap = 0;
+            pResourceAllocateStatus->reportFiNodeMap = 0;
+            pResourceAllocateStatus->nodeIdFromDstFi = 0;
+            pResourceAllocateStatus->twoHopNodeMap = 0;
+        }else{
+            /* Require a subsequent FI refresh to keep this entry alive. */
+            pResourceAllocateStatus->newFlag = 0;
+        }
+
+    }
+}
+
+/**
+  ****************************************************************************************
+  * @brief pre-allocate subframe in beacon region and control region
+  *        
+  * @param[in] u8  sf0Num              sf0 number in current frame configration.value range[1 2]
+  * @param[in] u8  controlSubFrameNum  control subframe number in current frame configration,value range[0 6]
+  * @param[in] u8  maxNodeNum          max node number supported in adhoc net
+  * @return void
+  * 
+  * @note   
+  ****************************************************************************************
+  */
+void init_tx_rx_sf_schdl(u8 sf0Num, u8 controlSubFrameNum,u8 maxNodeNum)
+{
+    u8 nodeNumAdj;
+    sf_schdl_t (*sfSchdlPtr)[10] = &(get_local_node_infos()->sfAssignMap[0]);
+    u8 myNodeId = get_own_node_id();
+    int i,j;
+    u8 controlFrameIdx = 0;
+    u8 curNodeId;
+    //sf0Num must not be bigger than MAX_SF0_NUM
+    //assert((sf0Num > 0) && (sf0Num <= MAX_SF0_NUM));
+    if(sf0Num > MAX_SF0_NUM){
+        plLog(ERR,"%s,%s:sf0Num(%d) > MAX_SF0_NUM(%d)",__FILE__,__FUNCTION__,(unsigned int)sf0Num,MAX_SF0_NUM); 
+    }
+
+    //controlSumFrameNum must not be bigger than MAX_CONTROLFRAME_NUM
+    //assert((controlSubFrameNum >= 0) && (controlSubFrameNum <= MAX_CONTROLFRAME_NUM));
+    if(controlSubFrameNum > MAX_CONTROLFRAME_NUM){
+        plLog(ERR,"%s,%s:controlSubFrameNum(%d) > MAX_CONTROLFRAME_NUM(%d)",__FILE__,__FUNCTION__,controlSubFrameNum,MAX_CONTROLFRAME_NUM); 
+    }
+
+    //max node number must not be bigger than MAX_NODE_NUM
+    //assert( (maxNodeNum <= MAX_NODE_NUM));
+    if(maxNodeNum > MAX_NODE_NUM){
+        plLog(ERR,"%s,%s:maxNodeNum(%d) > MAX_NODE_NUM(%d)",__FILE__,__FUNCTION__,(unsigned int)maxNodeNum,MAX_NODE_NUM); 
+    }
+
+    nodeNumAdj = (u8)((maxNodeNum + 3)/4) * 4;  // nodeNumAdj = round(maxNodeNum/4)*4;
+
+    
+    for(i = 0; i < 32; i++){
+        for(j = 0; j < 10; j++){
+            /*! pre-allocate beacon subframe,only the first maxNodeNum beacon will be occupied,others reserved*/
+            if(j < sf0Num){
+                if(i < maxNodeNum){ 
+                    if(i == myNodeId - 1){   //my beacon,tx
+                        sfSchdlPtr[i][j].action = ((j == 0)?SF_TX_BEACON_SF0:SF_TX_BEACON_SF1);
+                        sfSchdlPtr[i][j].nodeId = 0xff;
+                        if(sf0Num == 1){
+                            sfSchdlPtr[i][j].sfType = PHY_SF_TYPE_OF_SINGLE;
+                        }else{
+                            sfSchdlPtr[i][j].sfType = ((j == 0)?PHY_SF_TYPE_OF_FIRST:PHY_SF_TYPE_OF_LAST);
+                        }
+                        sfSchdlPtr[i][j].mcs = 6;
+                    }else{                   //other node's beacon,rx
+                        sfSchdlPtr[i][j].action = ((j == 0)?SF_DETECT_PSS:SF_RX_BEACON);
+                        sfSchdlPtr[i][j].nodeId = (i+1);  // who tx
+                        if(sf0Num == 1){
+                            sfSchdlPtr[i][j].sfType = PHY_SF_TYPE_OF_SINGLE;
+                        }else{
+                            sfSchdlPtr[i][j].sfType = ((j == 0)?PHY_SF_TYPE_OF_FIRST:PHY_SF_TYPE_OF_LAST);
+                        }
+                        sfSchdlPtr[i][j].mcs = 6;
+                    }   
+                }else{
+                        sfSchdlPtr[i][j].action = SF_NO_ACTION;
+                        sfSchdlPtr[i][j].nodeId = 0;  // who tx
+                        if(sf0Num == 1){
+                            sfSchdlPtr[i][j].sfType = PHY_SF_TYPE_OF_SINGLE;
+                        }else{
+                            sfSchdlPtr[i][j].sfType = ((j == 0)?PHY_SF_TYPE_OF_FIRST:PHY_SF_TYPE_OF_LAST);
+                        }
+                        sfSchdlPtr[i][j].mcs = 6;
+                }
+            }
+
+            /*! pre-allocate control subframe*/
+            if(j >= sf0Num && j < sf0Num + controlSubFrameNum){
+                curNodeId = (controlFrameIdx + nodeNumAdj/2) % nodeNumAdj + 1;
+                controlFrameIdx = controlFrameIdx + 1;
+                if(curNodeId <= maxNodeNum){
+                    if(curNodeId == myNodeId){   //my control subframe,tx
+                        sfSchdlPtr[i][j].action = SF_TX_DATA; //not specially define action type for control frame
+                                                              //now use (action==SF_TX_DATA && nodeId = 0xff) indicate control frame tx
+                        sfSchdlPtr[i][j].nodeId = 0xff;
+                        sfSchdlPtr[i][j].sfType = PHY_SF_TYPE_OF_SINGLE;
+                        sfSchdlPtr[i][j].mcs = 6;
+                    }else{                   //other node's control subframe,tx
+                        sfSchdlPtr[i][j].action = SF_RX_DATA; 
+                        sfSchdlPtr[i][j].nodeId = curNodeId;
+                        sfSchdlPtr[i][j].sfType = PHY_SF_TYPE_OF_SINGLE;
+                        sfSchdlPtr[i][j].mcs = 6;
+                    }
+                }else{                       //reserved
+                        sfSchdlPtr[i][j].action = SF_NO_ACTION; 
+                        sfSchdlPtr[i][j].nodeId = 0;
+                        sfSchdlPtr[i][j].sfType = PHY_SF_TYPE_OF_SINGLE;
+                        sfSchdlPtr[i][j].mcs = 6;
+                }
+            } 
+
+            /*! subframe in data region keep free status*/ 
+            if(j >= sf0Num + controlSubFrameNum){
+                sfSchdlPtr[i][j].action = SF_NO_ACTION; 
+                sfSchdlPtr[i][j].nodeId = 0;
+                sfSchdlPtr[i][j].sfType = PHY_SF_TYPE_OF_SINGLE;
+                sfSchdlPtr[i][j].mcs = 6;
+            }
+        }
+    }
+	plLog(INF, "schdl(resoure_grant): rf.sf:0.1,action:%d,sfType:%d \r\n", sfSchdlPtr[0][1].action,sfSchdlPtr[0][1].sfType);
+}
+
+/**
+  ****************************************************************************************
+  * @brief update subframe schedule in data region based on updated resourceAllocateTable
+  *        
+  * @param[in] void 
+  * 
+  * @return void
+  * 
+  * @note   
+  ****************************************************************************************
+  */
+void update_tx_rx_sf_schdl()
+{
+    u8 i;
+    u8 busy;
+    u8 numOfAllocatePeriod = 32/ALLOCATION_FRAME_PERIOD;
+    sf_schdl_t (*sfSchdlPtr)[10] = &(get_local_node_infos()->sfAssignMap[0]);
+    resourceUnitStatus_t *pResourceUnitStatus;
+    resourceUnitPos_t    *pResourceUnitPos;
+
+    u8 frameNum;
+    u8 numOfSubFrame;    //number of subframe in this resource unit
+    u8 firstSubFrame;    //first subframe number of this resource unit
+    
+    u8 periodIdx;
+    u8 subFrameIdx;
+    u8 curFrameNum;
+    u8 curSubFrameNum;
+    u8 srcNodeId;
+    u8 dstNodeId;
+    u8 myNodeId = get_own_node_id();
+    for(i = 0; i < resourceUnitNum; i++){
+        pResourceUnitStatus = &frameResourceInfos.resourceUnitStatus[i];
+        pResourceUnitPos        = &resourceUnitMapTable.resourceUnitPos[i];
+        busy = pResourceUnitStatus->busy;
+        frameNum      = pResourceUnitPos->frameNum;
+        numOfSubFrame = pResourceUnitPos->numOfSubFrame;
+        firstSubFrame = pResourceUnitPos->firstSubFrame;
+
+        srcNodeId     = pResourceUnitStatus->srcNodeId;
+        dstNodeId     = pResourceUnitStatus->dstNodeId;
+
+        switch(busy){
+            case 0:    //resource unit is free
+                for(periodIdx = 0; periodIdx < numOfAllocatePeriod; periodIdx++){
+                    for(subFrameIdx = 0; subFrameIdx < numOfSubFrame; subFrameIdx++){
+                        curFrameNum = frameNum + periodIdx*ALLOCATION_FRAME_PERIOD;
+                        curSubFrameNum = firstSubFrame + subFrameIdx;
+                        sfSchdlPtr[curFrameNum][curSubFrameNum].action = SF_NO_ACTION; 
+                        sfSchdlPtr[curFrameNum][curSubFrameNum].nodeId = 0;
+                        sfSchdlPtr[curFrameNum][curSubFrameNum].sfType = PHY_SF_TYPE_OF_SINGLE;
+                        sfSchdlPtr[curFrameNum][curSubFrameNum].mcs    = 6;
+                    }
+                }
+            break;
+            case 1:    //resource unit is pre-allocated (not confirmed yet)
+                /* The owner never transmits on a pre-allocated RU (the old
+                   srcNodeId == myNodeId branch left it as NO_ACTION).
+                   Scheduling RX_DATA here for dstNodeId == myNodeId made the
+                   receiver open a window that the transmitter never fills,
+                   wasting that RU every period.  UM has no ARQ to recover the
+                   lost PDU, so wait until busy==2 (confirmed). */
+                for(periodIdx = 0; periodIdx < numOfAllocatePeriod; periodIdx++){
+                    for(subFrameIdx = 0; subFrameIdx < numOfSubFrame; subFrameIdx++){
+                        curFrameNum = frameNum + periodIdx*ALLOCATION_FRAME_PERIOD;
+                        curSubFrameNum = firstSubFrame + subFrameIdx;
+                        sfSchdlPtr[curFrameNum][curSubFrameNum].action = SF_NO_ACTION;
+                        sfSchdlPtr[curFrameNum][curSubFrameNum].nodeId = 0;
+                        sfSchdlPtr[curFrameNum][curSubFrameNum].sfType = PHY_SF_TYPE_OF_SINGLE;
+                        sfSchdlPtr[curFrameNum][curSubFrameNum].mcs    = 6;
+                    }
+                }
+
+            break;
+            case 2:    //resource unit is occupied
+                for(periodIdx = 0; periodIdx < numOfAllocatePeriod; periodIdx++){
+                    for(subFrameIdx = 0; subFrameIdx < numOfSubFrame; subFrameIdx++){
+                        curFrameNum = frameNum + periodIdx*ALLOCATION_FRAME_PERIOD;
+                        curSubFrameNum = firstSubFrame + subFrameIdx;
+                        if(srcNodeId == myNodeId){     //my resource, tx
+                            sfSchdlPtr[curFrameNum][curSubFrameNum].action = SF_TX_DATA; 
+                            sfSchdlPtr[curFrameNum][curSubFrameNum].nodeId = dstNodeId;
+                            sfSchdlPtr[curFrameNum][curSubFrameNum].sfType = ((subFrameIdx == 0)?PHY_SF_TYPE_OF_FIRST:((subFrameIdx == numOfSubFrame-1)? PHY_SF_TYPE_OF_LAST:PHY_SF_TYPE_OF_MIDDLE));
+                            
+                            //****************undertermined******************
+                            sfSchdlPtr[curFrameNum][curSubFrameNum].mcs    = 6;
+
+                        }else if(dstNodeId == myNodeId){
+                            sfSchdlPtr[curFrameNum][curSubFrameNum].action = SF_RX_DATA;
+                            sfSchdlPtr[curFrameNum][curSubFrameNum].nodeId = srcNodeId;
+                            sfSchdlPtr[curFrameNum][curSubFrameNum].sfType = ((subFrameIdx == 0)?PHY_SF_TYPE_OF_FIRST:((subFrameIdx == numOfSubFrame-1)? PHY_SF_TYPE_OF_LAST:PHY_SF_TYPE_OF_MIDDLE));
+                            sfSchdlPtr[curFrameNum][curSubFrameNum].mcs    = 6;
+                        }else{
+                            sfSchdlPtr[curFrameNum][curSubFrameNum].action = SF_NO_ACTION;
+                            sfSchdlPtr[curFrameNum][curSubFrameNum].nodeId = 0;
+                            sfSchdlPtr[curFrameNum][curSubFrameNum].sfType = PHY_SF_TYPE_OF_SINGLE;
+                            sfSchdlPtr[curFrameNum][curSubFrameNum].mcs    = 6;
+                        }
+                    }
+                }
+            break;
+            default:
+                for(periodIdx = 0; periodIdx < numOfAllocatePeriod; periodIdx++){
+                    for(subFrameIdx = 0; subFrameIdx < numOfSubFrame; subFrameIdx++){
+                        curFrameNum = frameNum + periodIdx*ALLOCATION_FRAME_PERIOD;
+                        curSubFrameNum = firstSubFrame + subFrameIdx;
+                        sfSchdlPtr[curFrameNum][curSubFrameNum].action = SF_NO_ACTION; 
+                        sfSchdlPtr[curFrameNum][curSubFrameNum].nodeId = 0;
+                        sfSchdlPtr[curFrameNum][curSubFrameNum].sfType = PHY_SF_TYPE_OF_SINGLE;
+                        sfSchdlPtr[curFrameNum][curSubFrameNum].mcs    = 6;
+                    }
+                }
+            break;
+        }
+
+    }
+}
+
+#ifdef DYNAMIC_SF_ALLOC
+
+/**
+  ****************************************************************************************
+  * @brief Refresh valid PTP links from the current 1-hop neighbor map and fix dstNodeId.
+  *        Mesh only allocates resources toward one-hop neighbors (next hops).
+  *
+  * @param[in] void
+  *
+  * @return void
+  ****************************************************************************************
+  */
+void nw_resource_grant_update_link_infos(void)
+{
+    u8  myNodeId = get_own_node_id();
+    u32 oneHopMap = get_neighbour_list()->nListFor1HopMap;
+    u8  i;
+
+    bandInfosOfLocalNode.ptpLinkValidMap = oneHopMap & (~(1UL << (myNodeId - 1)));
+
+    for(i = 0; i < MAX_NODE_NUM; i++)
+    {
+        bandInfosOfLocalNode.bandInfosOfLink[i].dstNodeId = i + 1;
+    }
+}
+
+/**
+  ****************************************************************************************
+  * @brief Convert MAC byte demand into RU demand for every valid one-hop link.
+  *
+  * @param[in] void
+  *
+  * @return void
+  ****************************************************************************************
+  */
+static void nw_resource_grant_update_demand(void)
+{
+    localNodeInfos_t *pLocalNodeInfo = get_local_node_infos();
+    bandDemandInfos_t *pBandDemandInfos;
+    u8  i;
+    u8  mcs;
+    u32 byteNumOf2Sf;
+    u32 ruCnt;
+
+    for(i = 0; i < MAX_NODE_NUM; i++)
+    {
+        if((bandInfosOfLocalNode.ptpLinkValidMap & (1UL << i)) == 0)
+        {
+            continue;
+        }
+
+        pBandDemandInfos = &pLocalNodeInfo->dataSfDemand[i];
+        //mcs = 6;
+        mcs = nw_rg_link_alloc_mcs((u8)(i + 1));
+        byteNumOf2Sf = nw_sf_get_byte_num_of_2sfs(mcs);
+        if(byteNumOf2Sf == 0)
+        {
+            byteNumOf2Sf = 1;
+        }
+        ruCnt = (pBandDemandInfos->tatalDemandDataByteNum + byteNumOf2Sf - 1) / byteNumOf2Sf;
+        pBandDemandInfos->totalDemandDataSfNum = (ruCnt > 255) ? 255 : (u8)ruCnt;
+        
+        plLog(INF,"resource_grant_demand-node %d: totalDataByteNum %lu, ruCnt %lu\r\n",i,pBandDemandInfos->tatalDemandDataByteNum,ruCnt);
+
+    }
+}
+
+/**
+  ****************************************************************************************
+  * @brief One-shot initialization of the dynamic resource grant engine for Mesh.
+  *        Replaces nw_sf_schdl_table_calc() / nw_tx_rx_sf_schdl() init path.
+  *
+  * @param[in] maxNodeNum   max node number supported in the mesh network.
+  *
+  * @return void
+  ****************************************************************************************
+  */
+void nw_resource_grant_init(u8 maxNodeNum)
+{
+    localNodeInfos_t *pLocalNodeInfo = get_local_node_infos();
+    u8 sf0Num = NW_MESH_SF0_NUM;                    /* SF0 is the beacon subframe; SF1 is the first control subframe */
+    u8 controlSubFrameNum = pLocalNodeInfo->ctrlSfConf + 1;
+    u8 gapNum = pLocalNodeInfo->gapType;
+    u8 myNodeId = get_own_node_id();
+
+    if(gapNum != 1 && gapNum != 2 && gapNum != 3)
+    {
+        gapNum = 1;
+    }
+    /* init_sfType_constant expects number of GP OFDM symbols: 1/2/6. */
+    if(gapNum == 3)
+    {
+        gapNum = 6;
+    }
+
+    init_sfType_constant(gapNum);
+    generate_resourceUnitMapTable(sf0Num, controlSubFrameNum);
+    init_tx_rx_sf_schdl(sf0Num, controlSubFrameNum, maxNodeNum);
+
+    memset(&bandInfosOfLocalNode, 0, sizeof(bandInfosOfLocalNode));
+    memset(&frameResourceInfos, 0, sizeof(frameResourceInfos));
+    memset(&resourceAllocateTable, 0, sizeof(resourceAllocateTable));
+    memset(resourceLinkReports,0,sizeof(resourceLinkReports));
+
+    frameResourceInfos.resourceNum = resourceUnitNum;
+    frameResourceInfos.nodeIdOfFI  = myNodeId;
+
+    nw_resource_grant_update_link_infos();
+    nw_resource_grant_update_demand();
+
+    update_tx_rx_sf_schdl();
+}
+
+/**
+  ****************************************************************************************
+  * @brief Handle a received Frame Information message from a neighbor node.
+  *
+  * @param[in] msgBody   pointer to RX_NW_BANDWIDTH_FI_RX_IND_MSG_S.
+  *
+  * @return void
+  ****************************************************************************************
+  */
+void nw_resource_grant_fi_rx_hdl(void *msgBody)
+{
+    nwSduIndMsg_t        *pInd;
+    ctrl_msg_t           *pCtrl;
+    frameResourceInfos_t  fiLocal;
+
+    if(msgBody == NULL)
+    {
+        return;
+    }
+
+    /* NW body from RX MAC is nwSduIndMsg_t: [macRxheader_t][ctrl_msg_t][payload].
+    The FI payload starts after the 4-byte MAC RX header and the 1-byte ctrl type.
+    Copy it out first: pCtrl->msgbody sits at an odd offset (unaligned u32 access). */
+    pInd  = (nwSduIndMsg_t *)msgBody;
+    pCtrl = (ctrl_msg_t *)(pInd->aucData);
+    if(pCtrl->msg_type != NW_BANDWIDTH_FI)
+    {
+        plLog(WARN, "FI rx: unexpected ctrl type %d, drop\r\n", pCtrl->msg_type);
+        return;
+    }
+    memcpy(&fiLocal, pCtrl->msgbody, sizeof(fiLocal));
+    update_resourceAllocateTable(&fiLocal, 0);
+    update_frameInformation(&fiLocal, 0);
+}
+
+#if FIDBG_RU_DUMP
+/**
+  ****************************************************************************************
+  * @brief Dump the per-RU state once per 80 ms allocation period.
+  *
+  *        fi  = frameResourceInfos.resourceUnitStatus[]: the grant/occupancy
+  *              snapshot the current period's map was built from (the previous
+  *              period's FI plus neighbour FIs received since): busy 0 free /
+  *              1 pre-allocated / 2 occupied, source node, destination node.
+  *        al  = resourceAllocateTable[]: local + neighbour occupancy knowledge
+  *              (busy, owner, two-hop map, reporters, dst-FI owner, new flag).
+  *        map = sfAssignMap[] for this RU's first subframe: the template the
+  *              radio is using for the current period.
+  *
+  *        Called at the top of nw_resource_grant_periodic_update(), right after
+  *        update_tx_rx_sf_schdl(), before this period's confirm/pre-allocate
+  *        computes the next FI.
+  ****************************************************************************************
+  */
+static void fidbg_dump_ru_status(void)
+{
+    static u8 s_legend_done = 0;
+    localNodeInfos_t *pLocal = get_local_node_infos();
+    u8 myNodeId = get_own_node_id();
+    u8 freeCnt = 0;
+    u8 preCnt  = 0;
+    u8 occCnt  = 0;
+    u8 i;
+
+    for(i = 0; i < resourceUnitNum; i++){
+        u8 b = frameResourceInfos.resourceUnitStatus[i].busy;
+        if(b == 0){
+            freeCnt++;
+        }else if(b == 1){
+            preCnt++;
+        }else{
+            occCnt++;
+        }
+    }
+
+    if(!s_legend_done){
+        plLog(INF, "FIDBG RU fmt: [i] pos=frame.first+n fi=busy/src/dst al=busy/node/2hop/report/fromDst/new map=act/node\r\n");
+        s_legend_done = 1;
+    }
+    plLog(INF, "FIDBG RU: sfn=%u rf=%u sf=%u n=%u ptp=0x%08x free=%u pre=%u occ=%u me=%u\r\n",
+        (unsigned int)pLocal->superFrame,
+        (unsigned int)pLocal->radioFrame,
+        (unsigned int)pLocal->subframe,
+        (unsigned int)resourceUnitNum,
+        (unsigned int)bandInfosOfLocalNode.ptpLinkValidMap,
+        (unsigned int)freeCnt, (unsigned int)preCnt, (unsigned int)occCnt,
+        (unsigned int)myNodeId);
+
+    for(i = 0; i < resourceUnitNum; i++){
+        resourceUnitStatus_t    *fi  = &frameResourceInfos.resourceUnitStatus[i];
+        resourceAllocateStatus_t *al = &resourceAllocateTable[i];
+        resourceUnitPos_t       *pos = &resourceUnitMapTable.resourceUnitPos[i];
+        sf_schdl_t              *map = &pLocal->sfAssignMap[pos->frameNum][pos->firstSubFrame];
+
+#if !FIDBG_RU_DUMP_ALL
+        if((fi->busy == 0) && (al->busy == 0) && (al->nodeId == 0)){
+            continue;
+        }
+#endif
+        plLog(INF, "FIDBG RU[%02u] %02u.%u+%u fi=%u/%u/%u al=%u/%u/%08x/%08x/%u/%u map=%u/%u\r\n",
+            (unsigned int)i,
+            (unsigned int)pos->frameNum, (unsigned int)pos->firstSubFrame,
+            (unsigned int)pos->numOfSubFrame,
+            (unsigned int)fi->busy, (unsigned int)fi->srcNodeId, (unsigned int)fi->dstNodeId,
+            (unsigned int)al->busy, (unsigned int)al->nodeId,
+            (unsigned int)al->twoHopNodeMap, (unsigned int)al->reportFiNodeMap,
+            (unsigned int)al->nodeIdFromDstFi, (unsigned int)al->newFlag,
+            (unsigned int)map->action, (unsigned int)map->nodeId);
+    }
+}
+#endif /* FIDBG_RU_DUMP */
+
+/**
+  ****************************************************************************************
+  * @brief Periodic update called once per ALLOCATION_FRAME_PERIOD at frame boundary.
+  *        Detects conflicts, confirms pre-allocations, allocates new RUs, sends FI,
+  *        and refreshes the local sfAssignMap.
+  *
+  * @param[in] void
+  *
+  * @return void
+  ****************************************************************************************
+  */
+void nw_resource_grant_periodic_update(void)
+{
+    // FIDBG: FI sequence entry, dump per-neighbour demand/allocated snapshot
+    {
+        localNodeInfos_t *p = get_local_node_infos();
+        int di;
+        plLog(INF, "FIDBG seq: demand/alloc per link:");
+        for (di = 0; di < MAX_NODE_NUM; di++)
+        {
+            if (p->dataSfDemand[di].totalDemandDataSfNum > 0 ||
+                bandInfosOfLocalNode.bandInfosOfLink[di].grantedResourceUnitNum > 0)
+            {
+                plLog(INF, " [node%d: demand=%uB/%uunits granted=%u wait=%u]",
+                    di + 1, p->dataSfDemand[di].tatalDemandDataByteNum,
+                    p->dataSfDemand[di].totalDemandDataSfNum,
+                    bandInfosOfLocalNode.bandInfosOfLink[di].grantedResourceUnitNum,
+                    bandInfosOfLocalNode.bandInfosOfLink[di].waitingForGrantResourceUnitNum);
+            }
+        }
+        plLog(INF, "\r\n");
+    }
+    nw_resource_grant_update_link_infos();
+    nw_resource_grant_update_demand();
+
+    /* Rebuild this period's sfAssignMap from the grants that were already
+    advertised in the PREVIOUS period's FI, i.e. before this period's
+    confirm/pre-allocate step.  send_frameInformation() only queues the FI;
+    it is actually transmitted 2-3 frames later (schedule_fi_control_sf
+    arms frame 2/10/18/26 for node1, 3/11/19/27 for node2), and the peer
+    rebuilds its own map at its next rf%8==0 boundary.  Applying the new
+    grants here (right after send_frameInformation) made the transmitter
+    run one full period ahead of the receiver: whenever a grant changed,
+    UM lost the conflicting RU(s) and, without ARQ, never recovered them. */
+    update_tx_rx_sf_schdl();
+
+#if FIDBG_RU_DUMP
+    /* fi/al: grants advertised in the previous period; map: the template just
+       rebuilt from them for the current 80 ms period. */
+    fidbg_dump_ru_status();
+#endif
+
+    update_resourceAllocateTable(NULL, 1);
+    update_frameInformation(NULL, 1);
+
+    send_frameInformation();
+
+    init_frameInformation();
+    init_resourceAllocateTable();
+}
+
+#endif /* DYNAMIC_SF_ALLOC && !DYNAMIC_SF_ALLOC_MFTDMA */
+
+#endif //
+
+/* The generated build lists this translation unit explicitly. */
+#ifdef DYNAMIC_SF_ALLOC_MFTDMA
+#include "nw_resource_grant_mftdma.c"
+#endif
+
+#ifdef __cplusplus
+}
+#endif

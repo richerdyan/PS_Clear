@@ -3893,14 +3893,16 @@ void nw_data_demand_req_hdl(TX_NW_DATA_BYTE_DEMAND_MSG_S * msgbody)
         }
         else
         {
-            plLog(INF,"FIDBG data_demand: nodeId:%d, req size: %ld \n",nodeId, reqPtr->byteNum);
-            /*! it is a increment byte num. */
-            if (reqPtr->type == 0)   
+            if(reqPtr->type != 2)
+            {
+                plLog(INF,"FIDBG data_demand: nodeId:%d, req size: %ld \n",nodeId, reqPtr->byteNum);
+            }
+            /*! 0: incremental, 1: total, 2: status sync (byteNum is ignored) */
+            if (reqPtr->type == 0)
             {
                 demandPtr->tatalDemandDataByteNum += reqPtr->byteNum;    ///< add this increment num 
             }
-            /*! it is a total num. */
-            else     
+            else if(reqPtr->type == 1)
             {
                 demandPtr->tatalDemandDataByteNum = reqPtr->byteNum;    ///< update the total num
             }
@@ -3923,9 +3925,33 @@ void nw_data_demand_req_hdl(TX_NW_DATA_BYTE_DEMAND_MSG_S * msgbody)
 
             /*! to record max retx times for prior schedule. */
             demandPtr->has_retx_cnt = (demandPtr->has_retx_cnt > reqPtr->retxNum) ? demandPtr->has_retx_cnt : reqPtr->retxNum;
-            plLog(INF,"FIDBG data_demand: nodeId:%d,req size:%ld,arq:%d,amWin:%d,retx:%d,totDemandByte:%ld \n",
-                nodeId, reqPtr->byteNum, reqPtr->arqByteNum, reqPtr->amWinUsed, reqPtr->retxNum,
-                demandPtr->tatalDemandDataByteNum);
+
+            /* No AM window + no fresh data/retx in this report: the MAC's
+               pending lists are the authoritative backlog.  Clear demand that
+               was left behind by a finished service (e.g. a node that was the
+               sender in the previous test and is now the receiver) without a
+               reboot.  type=2 is the periodic 80 ms status sync. */
+            if((reqPtr->amWinUsed == 0) &&
+               ((reqPtr->type == 2) ||
+                ((reqPtr->byteNum == 0) && (reqPtr->retxNum == 0))))
+            {
+                u32 oldDemand = demandPtr->tatalDemandDataByteNum;
+                demandPtr->tatalDemandDataByteNum = reqPtr->pendingDataBytes;
+                demandPtr->has_retx_cnt = 0;
+                if(oldDemand != demandPtr->tatalDemandDataByteNum)
+                {
+                    plLog(INF,"FIDBG demand sync: nodeId:%d, amWin:%u, pending:%lu, oldDemand:%lu, newDemand:%lu \r\n",
+                        nodeId, reqPtr->amWinUsed, reqPtr->pendingDataBytes,
+                        oldDemand, demandPtr->tatalDemandDataByteNum);
+                }
+            }
+
+            if(reqPtr->type != 2)
+            {
+                plLog(INF,"FIDBG data_demand: nodeId:%d,req size:%ld,arq:%d,amWin:%d,retx:%d,pending:%lu,type:%d,totDemandByte:%ld \n",
+                    nodeId, reqPtr->byteNum, reqPtr->arqByteNum, reqPtr->amWinUsed, reqPtr->retxNum,
+                    reqPtr->pendingDataBytes, reqPtr->type, demandPtr->tatalDemandDataByteNum);
+            }
 
 #ifdef DYNAMIC_SF_ALLOC
             {

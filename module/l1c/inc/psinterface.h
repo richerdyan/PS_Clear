@@ -1022,6 +1022,7 @@ typedef struct
     u16   arqByteNum;             ///< pending ARQ feedback bytes (control-plane demand)
     u8    amWinUsed;              ///< AM TX window occupancy in SDUs (0 if no AM link)
     u8    reserved;               ///< keep 4-byte alignment
+    u32   pendingDataBytes;       ///< current unsent data bytes (AM/UM pending lists), for demand resync
 }byte_request_t;
 
 typedef struct
@@ -1232,5 +1233,4 @@ int dealloc_ps_msgbody(void** ppmsgbody);
 int ps_SendMsg(u16 src, u16 msgID, u16 dst, u32* msgBodyPtr, u16 len);
 BOOL generic_u32_tracker(ValueChangeTracker* vct, ...);
 #endif
-
 

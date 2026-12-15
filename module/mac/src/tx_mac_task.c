@@ -2066,6 +2066,105 @@ void txMacSduCntDbg()
     return;
 }
 // Periodically trigger TX_NW_DATA_DEMAND_MSG
+static u32 mac_rx_pending_bytes(u8 nodeIdx, u8 isAm)
+{
+    rxRingBuffer_t *pRing;
+    u8 prio;
+    u32 total = 0;
+
+    for(prio = 0; prio < DATA_PRIORITY_LEVEL_MAX; prio++){
+        pRing = isAm ? &g_rxAmPendingList[nodeIdx][prio] : &g_rxUmPendingList[nodeIdx][prio];
+        if((pRing->capacity > 0) && (pRing->elem != NULL)){
+            u32 cnt = rx_ring_buffer_count(pRing);
+            u32 q;
+            for(q = 0; q < cnt; q++){
+                u32 idx = (pRing->head + q) % pRing->capacity;
+                total += pRing->elem[idx].payloadLen;
+            }
+        }
+    }
+    return total;
+}
+
+static u32 mac_tx_pending_bytes(u8 nodeIdx, u8 isAm)
+{
+    txRingBuffer_t *pRing = isAm ? &g_txAmPendingList[nodeIdx] : &g_txUmPendingList[nodeIdx];
+    u16 cap = isAm ? MAC_AM_PENDING_LIST_LEN : MAC_UM_PENDING_LIST_LEN;
+    u32 total = 0;
+    u16 k;
+
+    if(pRing->elem == NULL){
+        return 0;
+    }
+    for(k = 0; k < pRing->currLen; k++){
+        u16 idx = (u16)((pRing->headIdx + k) % cap);
+        u32 len = pRing->elem[idx].sdu.payloadLen;
+        if(pRing->elem[idx].splitStat != e_SDU_UNSPLIT){
+            if(pRing->elem[idx].splittedLen <= len){
+                len -= pRing->elem[idx].splittedLen;
+            }else{
+                len = 0;
+            }
+        }
+        total += len;
+    }
+    return total;
+}
+
+static u32 mac_get_pending_data_bytes(u8 nodeIdx)
+{
+    return mac_rx_pending_bytes(nodeIdx, TRUE) + mac_rx_pending_bytes(nodeIdx, FALSE)
+         + mac_tx_pending_bytes(nodeIdx, TRUE) + mac_tx_pending_bytes(nodeIdx, FALSE);
+}
+
+/* Periodic 80 ms status sync: the NW uses pendingDataBytes to clear demand
+   that has no business behind it, and to make an idle AM/UM link drain without
+   a reboot.  type=2 means "status only", byteNum is intentionally 0. */
+static void reportMacDemandSync(void)
+{
+    TX_NW_DATA_BYTE_DEMAND_MSG_S *msgBody = TX_NULL;
+    byte_request_t *pReq = TX_NULL;
+    neighborList_t *pNbr = get_neighbour_list();
+    u32 oneHopMap = (pNbr != TX_NULL) ? pNbr->nListFor1HopMap : 0;
+    u8 myNodeId = get_own_node_id();
+    u8 peerCnt = 0;
+    u8 i;
+    int status;
+
+    if(myNodeId == 0){
+        return;
+    }
+    oneHopMap &= ~(1UL << (myNodeId - 1));
+    for(i = 0; i < NODE_CAPACITY; i++){
+        if(oneHopMap & (1UL << i)){
+            peerCnt++;
+        }
+    }
+    if(peerCnt == 0){
+        return;
+    }
+    if(TX_SUCCESS != osalBlockGetApi((void **)&msgBody, MSG_BLOCK, sizeof(TX_NW_DATA_BYTE_DEMAND_MSG_S), 0, __func__, __LINE__)){
+        return;
+    }
+    memset(msgBody, 0, sizeof(TX_NW_DATA_BYTE_DEMAND_MSG_S));
+    msgBody->dstNodeNum = peerCnt;
+    pReq = &msgBody->byteReqPtr[0];
+    for(i = 0; i < NODE_CAPACITY; i++){
+        if((oneHopMap & (1UL << i)) == 0){
+            continue;
+        }
+        pReq->dstNodeId = (u8)(i + 1);
+        pReq->type = 2;
+        pReq->amWinUsed = (u8)((sg_txAmManagementInfo.amEntity[i].arqWinLen > 255) ? 255 : sg_txAmManagementInfo.amEntity[i].arqWinLen);
+        pReq->pendingDataBytes = mac_get_pending_data_bytes(i);
+        pReq++;
+    }
+    status = ps_SendMsg(MAC_TX_TASK_ID, TX_NW_DATA_BYTE_DEMAND_REQ, NW_TASK_ID, (u32 *)msgBody, sizeof(TX_NW_DATA_BYTE_DEMAND_MSG_S));
+    if(0 != status){
+        osalBlockPutApi((void *)msgBody, __func__, __LINE__);
+    }
+}
+
 void reportMacTput(){
     u8 nodeIdx = 0;
     u8 dstNodeNum = 0;
@@ -2135,6 +2234,7 @@ void reportMacTput(){
                    does not turn a 14-byte feedback into a whole data RU. */
                 p_byte_reuest->arqByteNum = (pReportTput->arqRptBytes[nodeIdx] > 0xFFFFU) ? 0xFFFFU : (u16)pReportTput->arqRptBytes[nodeIdx];
                 p_byte_reuest->amWinUsed = (u8)((sg_txAmManagementInfo.amEntity[nodeIdx].arqWinLen > 255) ? 255 : sg_txAmManagementInfo.amEntity[nodeIdx].arqWinLen);
+                p_byte_reuest->pendingDataBytes = mac_get_pending_data_bytes(nodeIdx);
                 
                 g_txMacSduStatistics.txReportTputLen += (p_byte_reuest->byteNum + p_byte_reuest->arqByteNum);
 
@@ -5276,6 +5376,13 @@ void tx_mac_periodic_timer_hdl()
 {
     // Things to do:
     arqRptGenTxTick();
+    {
+        static u8 demandSyncTicks = 0;
+        if(++demandSyncTicks >= 8){
+            demandSyncTicks = 0;
+            reportMacDemandSync();
+        }
+    }
     // 1. Report MAC throughput
     //reportMacTput();
 #ifdef PC_TEST

@@ -2107,6 +2107,7 @@ void send_subframe_tx_ind(u8 frame, u8 subframe,u8 vaildTbBimap,u16 max_tb_size)
         msgbody->targetSubframe = subframe;
         msgbody->targetNodeId = l1c.nodeid_n4;
         msgbody->pschDataType = l1c.subframe_datatype_n4;
+        msgbody->reserve = l1c.ctrl_kind_n4;
         msgbody->tbBitmap = vaildTbBimap;
         //TX do not use pduBufferid, it just fill the buffer id into Shared Pdu buffer info let L1C check 
         msgbody->pduBufferid = l1c.tx_buffer_id;
@@ -4036,5 +4037,4 @@ void slice_free_batch(sliceAllocator_t* alloc, u16 count, const u16* slices) {
     }
 }
 #endif
-
 

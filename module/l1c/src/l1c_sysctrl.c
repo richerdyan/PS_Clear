@@ -836,6 +836,8 @@ void update_subframe_schedule_n3n4(void)
     l1c.subframe_structure_n4 = subframe_sche_info_n4.sfType;//update new n-4
     l1c.action_n4 = subframe_sche_info_n4.action;
     l1c.nodeid_n4 = subframe_sche_info_n4.nodeId;
+    l1c.ctrl_kind_n4 = (l1c.action_n4 == SF_TX_CTRL_DATA) ?
+                        subframe_sche_info_n4.ctrlKind : 0;
     if (l1c.action_n4 == SF_RX_DATA){
         incL1cMeasRxSf(1);
     }
@@ -1296,5 +1298,3 @@ void stub_nw_time_adjust_ind()
     plLog(INF, "stub stub_nw_time_adjust_ind");
 }
 #endif
-
-

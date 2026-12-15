@@ -4494,7 +4494,7 @@ void fillBeaconPdu(u8 tbBitmap, u32 maxtbsize, u8* dataBuffer[2])
     
 }
 
-void fillControlPdu(u8 tbBitmap, u32 maxtbsize, u8* dataBuffer[2])
+void fillControlPdu(u8 tbBitmap, u32 maxtbsize, u8* dataBuffer[2], u8 arqOnly)
 {
     u8 dataBufferId = 0;
     u32 pdu_size = 0;
@@ -4527,6 +4527,8 @@ void fillControlPdu(u8 tbBitmap, u32 maxtbsize, u8* dataBuffer[2])
     {
         remainingLen -= MAC_HEADER_LEN_WO_SDU_TLV;
     }
+    if(arqOnly == 0)
+    {
 
     // 1. Fill NW control buffer
     fillControlSdu(&g_macPduInfo[dataBufferId], &remainingLen, &fillStatus);
@@ -4546,6 +4548,7 @@ void fillControlPdu(u8 tbBitmap, u32 maxtbsize, u8* dataBuffer[2])
 		}
 	}
 #endif
+    }
     // 2. Check and fill all active ARQ
     if (fillStatus != 2)
     {
@@ -5092,7 +5095,8 @@ void   subframe_tx_indication_hdl(L1C_TX_SF_TX_IND_MSG_S* msg)
         	extern u8 get_l1c_sf(void);
         	u16 radio = get_l1c_sfn();
         	u16 subframe = get_l1c_sf();
-            fillControlPdu(msg->tbBitmap,msg->maxTbSize,tx_info.pdubuffer);
+            u8 arqOnly = (msg->reserve == 3) ? 1 : 0;
+            fillControlPdu(msg->tbBitmap,msg->maxTbSize,tx_info.pdubuffer, arqOnly);
             //set buffer status after tx filled all info to shared buffer
             plLog(TX_MAC_SYS_DBG_LVL,"CONTROL, PDU1 sduNum: %u cfrm %u, csf %u,sent fram %u , sf %u", g_macPduInfo[0].sduNum,radio, subframe,tx_info.frame,tx_info.subframe);
             g_txMacSduStatistics.ttiIndCtrlCnt++;

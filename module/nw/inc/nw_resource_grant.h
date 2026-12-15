@@ -47,18 +47,23 @@ extern "C" {
 #define NW_RG_AM_UM_ADAPT              (1)
 #endif
 
-/* Max number of own SF1 control cells armed per 80 ms period:
- * 1 = FI only; 2 = FI + dedicated ARQ-feedback cell (max_node_cnt <= 4). */
+/* Max number of own SF1 control cells armed per 80 ms period.  The actual
+ * number is limited by the available own SF1 cells:
+ *  - max_node_cnt=2, SF1-only control: 4 cells (FI + 3 ARQ-only; e.g. node2
+ *    1.1/3.1/5.1/7.1)
+ *  - max_node_cnt=4: 2 cells; max_node_cnt=8: 1 cell.
+ * Only the cells that exist in the schedule are armed. */
 #ifndef NW_RG_FB_CTRL_CELLS
-#define NW_RG_FB_CTRL_CELLS            (2)
+#define NW_RG_FB_CTRL_CELLS            (4)
 #endif
 
-/* Feedback cadence targets. 40 ms is 2x the ARQ report throttle (20 ms) and
- * leaves 60 ms margin to ARQ_RETX_TH_MS (100 ms); 20 ms is used only when the
- * AM traffic is feedback-limited (window >= 3/4, or the report rate exceeds
- * the 12.8 Mbps that a 40 ms grid can sustain). */
+/* Feedback cadence targets.  40 ms is 2x the ARQ report throttle (20 ms);
+ * 20 ms is the AM 24 Mbps profile: a 64-SDU (=64 KB) window can then turn
+ * over at ~26 Mbps, whereas 40 ms is limited to ~13 Mbps.  Below 40 ms the
+ * control cells alone are not enough; the sender reserves data RU slots for
+ * the receiver's extra ARQ opportunities (see NW_RG_PEER_FB_RESERVE_SLOTS). */
 #ifndef NW_RG_FB_TARGET_MS
-#define NW_RG_FB_TARGET_MS             (40)
+#define NW_RG_FB_TARGET_MS             (20)//(40)
 #endif
 #ifndef NW_RG_FB_TIGHT_MS
 #define NW_RG_FB_TIGHT_MS              (20)
@@ -78,6 +83,15 @@ extern "C" {
  * report; prevents one lost report from silently dropping the feedback cell. */
 #ifndef NW_RG_FB_HOLD_PERIODS
 #define NW_RG_FB_HOLD_PERIODS          (2)
+#endif
+
+/* Data RUs left free by an AM sender so the peer can place its 20 ms feedback
+ * opportunity at the 20 ms midpoints of its 40 ms control-cell grid.  The
+ * positions used are every (resourceUnitNum / this) slots; with 32 RUs this
+ * is 8 RUs at slots 0,4,8,...,28.  All possible 20 ms midpoints of an 8-frame
+ * control grid are among those slots. */
+#ifndef NW_RG_PEER_FB_RESERVE_SLOTS
+#define NW_RG_PEER_FB_RESERVE_SLOTS    (8)
 #endif
 
 /* UM data: spread the granted RUs over the 80 ms period instead of taking a
@@ -281,4 +295,3 @@ void nw_resource_grant_update_link_infos(void);
 #endif 
 
 #endif
-

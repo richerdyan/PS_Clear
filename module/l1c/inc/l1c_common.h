@@ -284,6 +284,7 @@ typedef struct {
     u8            singleNode_special_psch_nodeIdx;
     afcConfig_t afc_config;
     IF_PUSCH_CFG_S stIFPUSCHCfg;//PEND 1MSfor write fpga
+    u8            ctrl_kind_n4;   ///< control-cell kind for n-4 (1=FI, 2=normal control, 3=ARQ-only)
 }l1c_t;
 
 extern l1c_t l1c;

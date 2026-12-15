@@ -2492,6 +2492,7 @@ void nw_get_sf_schdl_infos_dyn(u8 sfIdx,u8 rfIdx,u16 supfIdx, sf_schdl_t* sf_sch
 
     sf_schdl_t (*sfSchdlPtr)[10] = &(get_local_node_infos()->sfAssignMap[0]);
     sf_schdl_t* ptr = sf_schdl;
+    ptr->ctrlKind = sfSchdlPtr[rfIdx][sfIdx].ctrlKind;
 
     if((default_nw_type == NW_D2D) || (default_nw_type == NW_STAR))
     {
@@ -2720,7 +2721,6 @@ void nw_get_sf_schdl_infos_dyn(u8 sfIdx,u8 rfIdx,u16 supfIdx, sf_schdl_t* sf_sch
 
 }
 #endif
-
 
 
 

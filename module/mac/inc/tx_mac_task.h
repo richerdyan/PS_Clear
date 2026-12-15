@@ -221,7 +221,7 @@ void fillDataPdu(u8 tbBitmap, u32 maxtbsize, u8 targetNodeId, u8* dataBuffer[2])
 void fillDataPduAm(u8 tbBitmap, u32 maxtbsize, u8 targetNodeId, u8* dataBuffer[2]);
 void fillDataPduUm(u8 tbBitmap, u32 maxtbsize, u8 targetNodeId, u8* dataBuffer[2]);
 void fillBeaconPdu(u8 tbBitmap, u32 maxtbsize, u8* dataBuffer[2]);
-void fillControlPdu(u8 tbBitmap, u32 maxtbsize, u8* dataBuffer[2]);
+void fillControlPdu(u8 tbBitmap, u32 maxtbsize, u8* dataBuffer[2], u8 arqOnly);
 void fillArqFeedbackSdu(u8 nodeId, macPduInfo_t* pMacPduInfo, u32* pRemainingLen, u8* pFillSts);
 void fillArqDiscardSdu(u8 nodeId, macPduInfo_t* pMacPduInfo, u32* pRemainingLen, u8* pFillSts);
 void mac_arq_feedback_msg_hdl(RX_TX_ARQ_FEEDBACK_MSG_S* msg);

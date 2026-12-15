@@ -18,6 +18,7 @@
  */
 #include "nw_sf_scheduler.h"
 #include "nw_resource_grant.h"
+#include "nw_buffer.h"
 #include "pl_log.h"
 #include "psinterface.h"
 #include "beacon.h"
@@ -5650,6 +5651,21 @@ void nw_dynamic_slot_rx_bitmap(u8 srcNodeId, u32 *bitmapIn, u8 rfNum)
  *
  ****************************************************************************************
  */
+/* While a father has a join-confirm SDU waiting in the control queue, expose
+ * its own SF1 control cells as general control cells (instead of the
+ * unarmed/ARQ-only fallback).  Otherwise the confirm can be stuck forever
+ * when the 80 ms FI scheduler has not armed a resource-grant FI cell yet
+ * (initial join / access phase).  The raw schedule is left untouched so the
+ * FI/ARQ role markers are not modified; only the copy returned to L1C is
+ * overridden. */
+static u8 nw_join_confirm_ctrl_pending(void)
+{
+    tx_mac_buff_t *buff;
+
+    GET_TX_QUE_ARRY(NW_JOIN_IN_NW_CONFIRM, buff);
+    return (buff != TX_NULL) && (buff->valid != 0);
+}
+
 void nw_get_sf_schdl_infos(u8 sfIdx,u8 rfIdx,sf_schdl_t* sf_schdl)
 {
     topo_t *topoPtr = get_topology();
@@ -5660,6 +5676,7 @@ void nw_get_sf_schdl_infos(u8 sfIdx,u8 rfIdx,sf_schdl_t* sf_schdl)
 
     sf_schdl_t (*sfSchdlPtr)[10] = &(get_local_node_infos()->sfAssignMap[0]);
     sf_schdl_t* ptr = sf_schdl;
+    ptr->ctrlKind = sfSchdlPtr[rfIdx][sfIdx].ctrlKind;
 	
 	//ptr =  &(get_local_node_infos()->sfAssignMap[rfIdx][sfIdx]);//YXP for DYNAMIC_SF_ALLOC
     //plLog(INF, "schdl(infos): default_nw_type:%d rf.sf:%d.%d,action:%d,targetId:%d,sfType:%d \r\n", default_nw_type,rfIdx,sfIdx,ptr->action,ptr->nodeId,ptr->sfType);
@@ -5670,7 +5687,13 @@ void nw_get_sf_schdl_infos(u8 sfIdx,u8 rfIdx,sf_schdl_t* sf_schdl)
 		{
 	        u8 targetNodeId = ((myNodeId == 1)? 2 : 1);
 		    /*! Though the sf is allocated to self, no data needs to tx. */
-		    if ((sfSchdlPtr[rfIdx][sfIdx].action == SF_TX_DATA) && (!(connectMap & (1L<<(targetNodeId-1)))))
+		    if ((sfSchdlPtr[rfIdx][sfIdx].action == SF_TX_DATA) &&
+		        (sfSchdlPtr[rfIdx][sfIdx].nodeId == 0xff))
+		    {
+		        ptr->action = SF_AGC_DMRS_TX;
+		        ptr->nodeId = INVALID_NODE_ID;
+		    }
+		    else if ((sfSchdlPtr[rfIdx][sfIdx].action == SF_TX_DATA) && (!(connectMap & (1L<<(targetNodeId-1)))))
 		    {
 		        ptr->action = SF_AGC_DMRS_TX;  //no action
 		        ptr->nodeId = INVALID_NODE_ID;  //clear
@@ -5956,6 +5979,25 @@ void nw_get_sf_schdl_infos(u8 sfIdx,u8 rfIdx,sf_schdl_t* sf_schdl)
 	    }
 #endif
 
+    /* Join-confirm rescue: a father must be able to send MSG2 while the
+       normal 80 ms FI scheduler has not armed its resource control cells
+       (e.g. initial join/access).  Expose own SF1 control opportunities as
+       general control cells while the confirm SDU is waiting.  Restrict to
+       SF1 so data SFs marked nodeId=0xff are never touched. */
+    if ((sfIdx == NW_MESH_SF0_NUM) &&
+        (((sfSchdlPtr[rfIdx][sfIdx].action == SF_TX_DATA) &&
+          (sfSchdlPtr[rfIdx][sfIdx].nodeId == 0xff)) ||
+         ((sfSchdlPtr[rfIdx][sfIdx].action == SF_TX_CTRL_DATA) &&
+          (sfSchdlPtr[rfIdx][sfIdx].ctrlKind != 0))) &&
+        nw_join_confirm_ctrl_pending())
+    {
+        ptr->action = SF_TX_CTRL_DATA;
+        ptr->nodeId = 0xff;
+        ptr->ctrlKind = 2;
+        plLog(INF, "FIDBG join ctrl expose: rf.sf=%u.%u action=7\r\n",
+            rfIdx, sfIdx);
+    }
+
     //plLog(INF, "schdl(infol): rf.sf:%d.%d,action:%d,targetId:%d,sfType:%d \r\n", rfIdx,sfIdx,ptr->action,ptr->nodeId,ptr->sfType);
     plLog(INF, "schdl(infosa): default_nw_type:%d rf.sf:%d.%d,action:%d,targetId:%d,sfType:%d \r\n", default_nw_type,rfIdx,sfIdx,ptr->action,ptr->nodeId,ptr->sfType);
     
@@ -5982,6 +6024,7 @@ void nw_get_sf_schdl_infos_with_interfer_opt(u8 sfIdx,u8 rfIdx,u16 supfIdx, sf_s
     u32 oneHopMap = nListPtr->nListFor1HopMap;
     u8 myNodeId = get_own_node_id();
     sf_schdl_t* ptr = sf_schdl;
+    ptr->ctrlKind = sfSchdlPtr[rfIdx][sfIdx].ctrlKind;
     static u8 lastflag = 0;
   
 
@@ -6347,6 +6390,7 @@ void nw_get_sf_schdl_infos_with_interfer(u8 sfIdx,u8 rfIdx,u16 supfIdx, sf_schdl
 
     sf_schdl_t (*sfSchdlPtr)[10] = &(get_local_node_infos()->sfAssignMap[0]);
     sf_schdl_t* ptr = sf_schdl;
+    ptr->ctrlKind = sfSchdlPtr[rfIdx][sfIdx].ctrlKind;
 
     if(peak_test == 0)
     {

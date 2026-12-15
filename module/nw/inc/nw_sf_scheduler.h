@@ -42,6 +42,7 @@ void nw_dynamic_slot_rx_bitmap(u8 srcNodeId, u32 *bitmapIn, u8 rfNum);
 void nw_data_demand_req_hdl(TX_NW_DATA_BYTE_DEMAND_MSG_S * msgbody);  //handle tx sf request
 
 u32 nw_sf_get_byte_num_of_2sfs(u8 mcs);
+u32 nw_sf_get_ctrl_tb_bytes(u8 mcs);
 u8 nw_rg_link_alloc_mcs(u8 peerNodeId);
 
 void nw_get_sf_schdl_infos(u8 sfIdx, u8 rfIdx,sf_schdl_t* sf_schdl);

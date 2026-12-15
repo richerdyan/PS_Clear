@@ -531,7 +531,9 @@ typedef struct
         u8    dataType : 2;      //0, data sdu; 1: signalling sdu 
         u8    rf;               //radio frame idx
         u8    sf;               //subframe idx
-        u16   byteNum;          ///< number of byte
+        u16   byteNum;          ///< number of byte (whole PDU)
+        u16   dataByteNum;      ///< data SDU bytes in this PDU, ARQ feedback excluded
+        u8    dataByteValid;    ///< 1: dataByteNum is valid (MAC filled it); 0: use byteNum
 }TX_NW_DATA_BYTE_TX_FINISH_MSG_S;
 #if 0
 /*this struct is for message L1C_RX_SF_RX_IND*/
@@ -1016,7 +1018,10 @@ typedef struct
     u8    dstNodeId;              ///< destination node Id
     u8    type;                   ///< 0: incremental ; 1: total, indicate that previous request should be discarded. 
     u16   retxNum;                ///< number of retrans
-    u32   byteNum;                ///< number of byte
+    u32   byteNum;                ///< data bytes (AM new/retx + UM), ARQ feedback excluded
+    u16   arqByteNum;             ///< pending ARQ feedback bytes (control-plane demand)
+    u8    amWinUsed;              ///< AM TX window occupancy in SDUs (0 if no AM link)
+    u8    reserved;               ///< keep 4-byte alignment
 }byte_request_t;
 
 typedef struct

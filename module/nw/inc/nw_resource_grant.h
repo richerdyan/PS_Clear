@@ -32,6 +32,87 @@ extern "C" {
 #define NW_RG_ALLOC_PERIOD_FRAMES  (8)    /* resource allocation period in radio frames */
 #define NW_MESH_SF0_NUM            (1)    /*NW_MESH sf0Num */
 
+/* ---- AM/UM adaptive allocation (2026-12-14) ------------------------------
+ * NW_RG_AM_UM_ADAPT:
+ *   1) ARQ feedback bytes are reported separately (byte_request_t.arqByteNum)
+ *      and never converted into a data RU by themselves;
+ *   2) a per-link "feedback opportunity grid" (own control cells + own TX RUs
+ *      toward that peer) drives RU placement so the max gap between two
+ *      consecutive feedback chances stays bounded;
+ *   3) if the grid is still too sparse, the link gets extra feedback-only RUs,
+ *      which are selected by max-gap minimisation instead of hash+stride;
+ *   4) UM links keep pure on-demand allocation and use a spread stride.
+ * Set to 0 to recover the pre-2026-12-14 behaviour. */
+#ifndef NW_RG_AM_UM_ADAPT
+#define NW_RG_AM_UM_ADAPT              (1)
+#endif
+
+/* Max number of own SF1 control cells armed per 80 ms period:
+ * 1 = FI only; 2 = FI + dedicated ARQ-feedback cell (max_node_cnt <= 4). */
+#ifndef NW_RG_FB_CTRL_CELLS
+#define NW_RG_FB_CTRL_CELLS            (2)
+#endif
+
+/* Feedback cadence targets. 40 ms is 2x the ARQ report throttle (20 ms) and
+ * leaves 60 ms margin to ARQ_RETX_TH_MS (100 ms); 20 ms is used only when the
+ * AM traffic is feedback-limited (window >= 3/4, or the report rate exceeds
+ * the 12.8 Mbps that a 40 ms grid can sustain). */
+#ifndef NW_RG_FB_TARGET_MS
+#define NW_RG_FB_TARGET_MS             (40)
+#endif
+#ifndef NW_RG_FB_TIGHT_MS
+#define NW_RG_FB_TIGHT_MS              (20)
+#endif
+#ifndef NW_RG_FB_TIGHT_WIN
+#define NW_RG_FB_TIGHT_WIN             (48)   /* 3/4 of TX_AM_ARQ_MAX_WIN_LEN=64 */
+#endif
+/* Feedback-limited proxy when the window occupancy is not visible locally.
+ * The 40 ms grid supports 64 SDU / 40 ms = 12.8 Mbps; above that the sender
+ * fills its window before the next feedback chance, so switch to 20 ms.
+ * 12.8 Mbps at 1 KB/SDU = 128 AM PDUs per 80 ms = 128 x 14 B of reports. */
+#ifndef NW_RG_FB_TIGHT_BYTES
+#define NW_RG_FB_TIGHT_BYTES           (1792) /* 128 x MAX_ARQ_PAYLOAD_SIZE(14) */
+#endif
+
+/* Keep the feedback grid alive this many 80 ms periods after the last ARQ
+ * report; prevents one lost report from silently dropping the feedback cell. */
+#ifndef NW_RG_FB_HOLD_PERIODS
+#define NW_RG_FB_HOLD_PERIODS          (2)
+#endif
+
+/* UM data: spread the granted RUs over the 80 ms period instead of taking a
+ * contiguous block, so a burst waits at most one RU interval (~2.5 ms * gap). */
+#ifndef NW_RG_UM_SPREAD_STRIDE
+#define NW_RG_UM_SPREAD_STRIDE         (7)
+#endif
+
+/* Fairness: rotate the first link served each period. */
+#ifndef NW_RG_LINK_ROTATION
+#define NW_RG_LINK_ROTATION            (1)
+#endif
+
+/* Minimum grant for any link that has pending data, when free RUs exist.
+ * One RU (2 SF = 2 ms per 80 ms) is ~55 kbps at MCS6/25 PRB and keeps a
+ * low-rate neighbour alive under congestion instead of starving it. */
+#ifndef NW_RG_MIN_RU_PER_LINK
+#define NW_RG_MIN_RU_PER_LINK          (1)
+#endif
+
+/* Ramp / release steps per 80 ms period.  UM has no ARQ to absorb a slow
+ * ramp, so a burst may take several RUs at once; AM is window-limited and
+ * keeps the conservative 2-RU step.  Release is gradual so a short gap in
+ * the offered load does not tear the grant down completely. */
+#ifndef NW_RG_UM_RAMP_STEP
+#define NW_RG_UM_RAMP_STEP             (8)
+#endif
+#ifndef NW_RG_AM_RAMP_STEP
+#define NW_RG_AM_RAMP_STEP             (2)
+#endif
+#ifndef NW_RG_RELEASE_STEP
+#define NW_RG_RELEASE_STEP             (2)
+#endif
+
+
 //structure of Frame inforamtion
 typedef struct
 {

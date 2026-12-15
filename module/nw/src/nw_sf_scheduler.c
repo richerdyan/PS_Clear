@@ -17,6 +17,7 @@
  ****************************************************************************************
  */
 #include "nw_sf_scheduler.h"
+#include "nw_resource_grant.h"
 #include "pl_log.h"
 #include "psinterface.h"
 #include "beacon.h"
@@ -371,6 +372,35 @@ u32 nw_sf_get_byte_num_of_2sfs(u8 mcs)
     }
 
     return byteNumOf2Sfs[0][mcs];
+}
+
+/* TBS of a single SF1 control subframe (the FI / ARQ feedback carrier).
+ * Same source as L1C: getMaxTbsize() with the single-subframe structure of the
+ * current gap configuration.  Used to decide whether the FI cell still has
+ * room for an ARQ feedback SDU or a dedicated feedback cell is required. */
+u32 nw_sf_get_ctrl_tb_bytes(u8 mcs)
+{
+    localNodeInfos_t* pLocalNodeInfo = get_local_node_infos();
+    u8 prbNum;
+    u8 sfType;
+
+    if (nw_sf_schdl_init_flag == 0)
+    {
+        nw_calc_byte_num_in_2sf_base_mcs();
+        nw_sf_schdl_init_flag = 1;
+    }
+    if ((pLocalNodeInfo->bw > 2) || (mcs >= 29))
+    {
+        return 0;
+    }
+    prbNum = prbT[pLocalNodeInfo->bw];
+    switch (pLocalNodeInfo->gapType)
+    {
+        case 2:  sfType = PHY_SF_TYPE_3; break;
+        case 3:  sfType = PHY_SF_TYPE_5; break;
+        default: sfType = PHY_SF_TYPE_1; break;
+    }
+    return getMaxTbsize(prbNum, sfType, mcs, prbNum);
 }
 
 #define RG_MCS_FALLBACK      (4)
@@ -3875,13 +3905,31 @@ void nw_data_demand_req_hdl(TX_NW_DATA_BYTE_DEMAND_MSG_S * msgbody)
                 demandPtr->tatalDemandDataByteNum = reqPtr->byteNum;    ///< update the total num
             }
 
+            /*! ARQ feedback demand is kept in a separate accumulator: it is a
+                control-plane need (SF1 control cells), not data bytes.  It must
+                never be divided by bytes-per-RU again, otherwise 14 B of
+                feedback turns into one whole data RU. */
+            demandPtr->tatalArqDemandByteNum += reqPtr->arqByteNum;
+            if (demandPtr->tatalArqDemandByteNum > 0xFFFF)
+            {
+                demandPtr->tatalArqDemandByteNum = 0xFFFF;
+            }
+            demandPtr->amWinUsed = reqPtr->amWinUsed;
+            if (reqPtr->arqByteNum > 0)
+            {
+                demandPtr->amActive = 1;
+                demandPtr->fbHoldCnt = NW_RG_FB_HOLD_PERIODS;
+            }
+
             /*! to record max retx times for prior schedule. */
             demandPtr->has_retx_cnt = (demandPtr->has_retx_cnt > reqPtr->retxNum) ? demandPtr->has_retx_cnt : reqPtr->retxNum;
-            plLog(INF,"FIDBG data_demand: nodeId:%d,req size:%ld,totDemandByte:%ld \n",nodeId, reqPtr->byteNum, demandPtr->tatalDemandDataByteNum);
+            plLog(INF,"FIDBG data_demand: nodeId:%d,req size:%ld,arq:%d,amWin:%d,retx:%d,totDemandByte:%ld \n",
+                nodeId, reqPtr->byteNum, reqPtr->arqByteNum, reqPtr->amWinUsed, reqPtr->retxNum,
+                demandPtr->tatalDemandDataByteNum);
 
 #ifdef DYNAMIC_SF_ALLOC
             {
-                u8 mcs = getMaxMcsSnr(1, nodeId);
+                u8 mcs = nw_rg_link_alloc_mcs((u8)nodeId);
                 u32 byteNumOf2Sf = nw_sf_get_byte_num_of_2sfs(mcs);
                 u32 ruCnt;
                 if (byteNumOf2Sf == 0)
@@ -6760,18 +6808,28 @@ void nw_data_tx_finish_hdl(TX_NW_DATA_BYTE_TX_FINISH_MSG_S* msgBody)
     }
     else if(ptr->dataType == 0)  //data tx
     {
+        /* Subtract only the data SDU bytes.  The PDU may additionally carry an
+           ARQ feedback SDU (and MAC headers); those bytes were never part of
+           the data demand, so using the whole PDU size here would under-demand
+           every AM PDU by the feedback size. */
+        u16 usedByte = ptr->dataByteNum;
+        if(!ptr->dataByteValid)
+        {
+            /* legacy producer: only the whole-PDU size is known */
+            usedByte = ptr->byteNum;
+        }
         /*! update data demand infos when L1C has called txmac to tx. */
         demandPtr[nodeId - 1].has_txed_sf_cnt += 1;    //update all allocation tx sf that has been schedule in super frame
-        if (demandPtr[nodeId - 1].tatalDemandDataByteNum > ptr->byteNum)  //update data byte number)
+        if (demandPtr[nodeId - 1].tatalDemandDataByteNum > usedByte)  //update data byte number)
         {
-            demandPtr[nodeId - 1].tatalDemandDataByteNum -= ptr->byteNum;  //update data byte number
+            demandPtr[nodeId - 1].tatalDemandDataByteNum -= usedByte;  //update data byte number
         }
         else
         {
             demandPtr[nodeId - 1].tatalDemandDataByteNum = 0;  //update data byte number
         }
         demandPtr[nodeId - 1].has_retx_cnt = 0;
-        plLog(TRC,"nodeId: %d, rf.sf:%u.%u, Data fin size: %d, surplus size: %ld \n ", nodeId,rfIdx,sfIdx,ptr->byteNum, demandPtr[nodeId - 1].tatalDemandDataByteNum);
+        plLog(TRC,"nodeId: %d, rf.sf:%u.%u, Data fin size: %d (data %d), surplus size: %ld \n ", nodeId,rfIdx,sfIdx,ptr->byteNum,usedByte, demandPtr[nodeId - 1].tatalDemandDataByteNum);
     }
 
 #ifdef DYNAMIC_DATA_SLOT

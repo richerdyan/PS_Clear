@@ -113,6 +113,7 @@ macPduDMADbg_t g_txMacPduDMADebugPool[TX_MAC_MAX_DMA_TASK] = {0};
 macDmaProfile_t g_txMacDmaProfile = {0};
 
 unsigned int g_TickFillData = 0;
+u16 g_txMacDataPayloadSize = 0;   /* data SDU bytes of the PDU being packed (ARQ feedback excluded) */
 u32 g_srcUmSdnDataSn[NODE_CAPACITY] = {0};
 u32 g_srcAmSdnDataSn[NODE_CAPACITY] = {0};
 
@@ -2130,9 +2131,12 @@ void reportMacTput(){
                 p_byte_reuest->byteNum += pReportTput->reTxBytes[nodeIdx];
                 p_byte_reuest->retxNum = pReportTput->reTxSduNum[nodeIdx];
 
-                p_byte_reuest->byteNum += pReportTput->arqRptBytes[nodeIdx];
+                /* ARQ feedback is control-plane demand: report it separately so NW
+                   does not turn a 14-byte feedback into a whole data RU. */
+                p_byte_reuest->arqByteNum = (pReportTput->arqRptBytes[nodeIdx] > 0xFFFFU) ? 0xFFFFU : (u16)pReportTput->arqRptBytes[nodeIdx];
+                p_byte_reuest->amWinUsed = (u8)((sg_txAmManagementInfo.amEntity[nodeIdx].arqWinLen > 255) ? 255 : sg_txAmManagementInfo.amEntity[nodeIdx].arqWinLen);
                 
-                g_txMacSduStatistics.txReportTputLen += p_byte_reuest->byteNum;
+                g_txMacSduStatistics.txReportTputLen += (p_byte_reuest->byteNum + p_byte_reuest->arqByteNum);
 
                 p_byte_reuest++;
             }
@@ -3858,31 +3862,27 @@ BOOL setAmArqNack(u8 nextHopId, u16 arqNakSn, u16* offsetArqHeadOffset)
             if ((pAmEntity->pTxAmEntitySduBuffer[i].sduSts != e_TXED_DIS) &&
                 (pAmEntity->pTxAmEntitySduBuffer[i].sduSts != e_TXED_DIS_ACK))
             {
-                // Update Tput for NACK SDU
-                if(pAmEntity->pTxAmEntitySduBuffer[i].sduSts != e_TXED_NAK_RETX_TMR || 
-                   pAmEntity->pTxAmEntitySduBuffer[i].sduSts != e_TXED_NAK_HARQ_DEALY_TMR )
+                /* First NACK after a transmission: reserve exactly one   */
+                /* retransmission demand.  Further NACKs only advance the */
+                /* state; they must not count the same retransmission again. */
+                if(pAmEntity->pTxAmEntitySduBuffer[i].sduSts == e_TXED_WO_CONFIRM)
                 {
-                    // in e_TXED_NAK_RETX_TMR, already do tput report.
-                    updateMacTput(pAmEntity->pTxAmEntitySduBuffer[i].sduInfoTx.sdu.payloadLen, nextHopId, pAmEntity->pTxAmEntitySduBuffer[i].sduInfoTx.sdu.priority);
-					plLog(INF,"check:am buf %d %d\n",pAmEntity->pTxAmEntitySduBuffer[i].sduInfoTx.sdu.payloadLen,pAmEntity->pTxAmEntitySduBuffer[i].sduInfoTx.sdu.priority);
-                }
-
-                if(pAmEntity->pTxAmEntitySduBuffer[i].sduSts != e_TXED_NAK_HARQ_DEALY_TMR)
-                {
-	                pAmEntity->pTxAmEntitySduBuffer[i].sduSts = e_TXED_NAK_HARQ_DEALY_TMR;
-	                pAmEntity->pTxAmEntitySduBuffer[i].nakHarqDelayTick = TTC_getCounterValue();
-                
-	                plLog(DBG, "arqNakSn %d sduSts %d nakHarqDelayTick %u", arqNakSn, pAmEntity->pTxAmEntitySduBuffer[i].sduSts, pAmEntity->pTxAmEntitySduBuffer[i].nakHarqDelayTick);
+                    updateMacReTput(pAmEntity->pTxAmEntitySduBuffer[i].sduInfoTx.sdu.payloadLen, nextHopId);
+                    pAmEntity->pTxAmEntitySduBuffer[i].sduSts = e_TXED_NAK_HARQ_DEALY_TMR;
+                    pAmEntity->pTxAmEntitySduBuffer[i].nakHarqDelayTick = TTC_getCounterValue();
+                    plLog(DBG, "arqNakSn %d sduSts %d nakHarqDelayTick %u", arqNakSn,
+                          pAmEntity->pTxAmEntitySduBuffer[i].sduSts,
+                          pAmEntity->pTxAmEntitySduBuffer[i].nakHarqDelayTick);
                 }
                 else if(pAmEntity->pTxAmEntitySduBuffer[i].sduSts == e_TXED_NAK_HARQ_DEALY_TMR)
                 {
                     pAmEntity->pTxAmEntitySduBuffer[i].sduSts = e_TXED_NAK;
                     pAmEntity->pTxAmEntitySduBuffer[i].nakHarqDelayTick = 0;
-                    
                     plLog(DBG, "arqNakSn %d sduSts NAK_HARQ_DEALY->NAK", arqNakSn);
-
                 }
-                  
+                /* Already e_TXED_NAK / e_TXED_NAK_RETX_TMR: keep it   */
+                /* retransmittable; a repeated NACK must not reset it  */
+                /* back to the HARQ-delay state.                        */
             }
             *offsetArqHeadOffset = idx;
             return TRUE;
@@ -4489,6 +4489,21 @@ void fillControlPdu(u8 tbBitmap, u32 maxtbsize, u8* dataBuffer[2])
 
 void fillDataPdu(u8 tbBitmap, u32 maxtbsize, u8 targetNodeId, u8* dataBuffer[2]){}
 
+static u16 mac_data_sdu_bytes(macPduInfo_t* pPdu)
+{
+    u16 total = 0;
+    u8 k;
+    for(k = 0; k < pPdu->sduNum; k++)
+    {
+        u8 t = pPdu->astMacSduInfo[k].sduType;
+        if((t == SDU_TYPE_TM_DATA) || (t == SDU_TYPE_UM_DATA) || (t == SDU_TYPE_AM_DATA) || (t == SDU_TYPE_AM_RE_DATA))
+        {
+            total = (u16)(total + pPdu->astMacSduInfo[k].sduLength);
+        }
+    }
+    return total;
+}
+
 void fillDataPduUm(u8 tbBitmap, u32 maxtbsize, u8 targetNodeId, u8* dataBuffer[2])
 {
     memset(&g_macPduInfo[0], 0, sizeof(macPduInfo_t));
@@ -4622,6 +4637,7 @@ void fillDataPduUm(u8 tbBitmap, u32 maxtbsize, u8 targetNodeId, u8* dataBuffer[2
         {
             mac_muxAsm_lineMem(targetNodeId, SUB_FRAME_TYPE_DCH, &g_macPduInfo[bufferId], dataBuffer[bufferId],&payloadLen, dmaCtrl);
             tx_info.payload_size += payloadLen;
+            g_txMacDataPayloadSize = (u16)(g_txMacDataPayloadSize + mac_data_sdu_bytes(&g_macPduInfo[bufferId]));
         }
     }
     
@@ -4801,6 +4817,7 @@ void fillDataPduAm(u8 tbBitmap, u32 maxtbsize, u8 targetNodeId, u8* dataBuffer[2
         {
             mac_muxAsm_lineMem(targetNodeId, SUB_FRAME_TYPE_DCH, &g_macPduInfo[bufferId], dataBuffer[bufferId],&payloadLen, dmaCtrl);
             tx_info.payload_size += payloadLen;
+            g_txMacDataPayloadSize = (u16)(g_txMacDataPayloadSize + mac_data_sdu_bytes(&g_macPduInfo[bufferId]));
         }
     }
     
@@ -4847,6 +4864,8 @@ void reportTxDataBytes()
             msgBody->sf = tx_info.subframe;
             msgBody->nodeId = tx_info.target_nodeid;
             msgBody->byteNum = tx_info.payload_size;
+            msgBody->dataByteNum = g_txMacDataPayloadSize;
+            msgBody->dataByteValid = 1;
             msgBody->dataType = 3;
             if (tx_info.psch_datatype == DATA_SUBFRAME){
                 msgBody->dataType = 0;
@@ -4929,6 +4948,7 @@ void   subframe_tx_indication_hdl(L1C_TX_SF_TX_IND_MSG_S* msg)
     BOOL reportDemd = (msg->pschDataType == DATA_SUBFRAME);
 #endif
     g_TickFillData = TTC_getCounterValue();
+    g_txMacDataPayloadSize = 0;
     const char strFunc[2][4] = { "UmF", "AmF" };
     switch(msg->pschDataType)
     {
@@ -5057,7 +5077,7 @@ void amEntityReTxTick(){
                 if(arqRetxTickDiff >= ARQ_RETX_TH){
                     // set to NACK, add one status, but not used now: e_TXED_NAK_RETX_TMR
                     sduEntry[pos].sduSts = e_TXED_NAK_RETX_TMR;
-                    updateMacTput(sduEntry[pos].sduInfoTx.sdu.payloadLen, nodeIdx+1, sduEntry[pos].sduInfoTx.sdu.priority);
+                    updateMacReTput(sduEntry[pos].sduInfoTx.sdu.payloadLen, nodeIdx+1);
                     plLog(TX_MAC_SYS_DBG_LVL,"AM-Auto-ReTx: WinStart: %d, Idx: %d, staus:CONFIRM -> NAK_RETX, transmittedtimes: %d, initSn: %d, sendSn:%d", 
                         pAmEntity->arqWinStartIdx, i, sduEntry[pos].transmittedTimes, sduEntry[pos].initSendSduSN, sduEntry[pos].sduSendSN);
 					plLog(INF,"CHECK: AMENTIY %d %d \n",sduEntry[pos].sduInfoTx.sdu.payloadLen,sduEntry[pos].sduInfoTx.sdu.priority);
@@ -5069,7 +5089,7 @@ void amEntityReTxTick(){
                 if(arqRetxTickDiff >= ARQ_RETX_TH)
                 {
                     sduEntry[pos].sduSts = e_TXED_NAK_RETX_TMR;
-                    updateMacTput(sduEntry[pos].sduInfoTx.sdu.payloadLen, nodeIdx+1, sduEntry[pos].sduInfoTx.sdu.priority);
+                    /* req demand is counted when the SDU is actually refilled */
                     plLog(TX_MAC_SYS_DBG_LVL,"AM-Auto-ReTx: WinStart: %d, Idx: %d, staus:NAK_HARQ_DELAY -> NAK_RETX transmittedtimes: %d, initSn: %d, sendSn:%d", 
                         pAmEntity->arqWinStartIdx, i, sduEntry[pos].transmittedTimes, sduEntry[pos].initSendSduSN, sduEntry[pos].sduSendSN);
 
@@ -5082,7 +5102,7 @@ void amEntityReTxTick(){
                     {
                         // set to NACK, add one status, but not used now: e_TXED_NAK_RETX_TMR
                         sduEntry[pos].sduSts = e_TXED_NAK;
-                        updateMacTput(sduEntry[pos].sduInfoTx.sdu.payloadLen, nodeIdx+1, sduEntry[pos].sduInfoTx.sdu.priority);
+                        /* req demand is counted when the SDU is actually refilled */
                         plLog(TX_MAC_SYS_DBG_LVL,"AM-Auto-ReTx: WinStart: %d, Idx: %d, staus:NAK_HARQ_DELAY -> NAK, transmittedtimes: %d, initSn: %d, sendSn:%d", 
                             pAmEntity->arqWinStartIdx, i, sduEntry[pos].transmittedTimes, sduEntry[pos].initSendSduSN, sduEntry[pos].sduSendSN);
 						plLog(INF,"CHECK: AMENTIY33 %d %d \n",sduEntry[pos].sduInfoTx.sdu.payloadLen,sduEntry[pos].sduInfoTx.sdu.priority);
@@ -5385,9 +5405,8 @@ int addNewSduDataToSduPendingList(u8 dstNodeId, SDU_TYPE_E sduType, u8 dataType,
             dstNodeId, sduType, sduDataPriority, pRxPendingList->head, pRxPendingList->tail); 
 #ifdef  DYN_SF_SCHDL
 					extern void updateMacTput(u16 payloadLen, u8 nextHopId, u8 sduPrioLevel);
-					u8 nextHopNodeId = getNextHopNodeId(dstNodeId);
 					plLog(INF,"CHECK: drop44 %d id %d\n",length,dstNodeId);
-					updateMacTput(length, nextHopNodeId,sduDataPriority);				                              
+					/* dropped SDU must not become a permanent NW demand */				                              
 #endif	            
         return -1;
     }
@@ -5487,7 +5506,7 @@ int addRelaySduDataToSduaPendingList(SDU_TYPE_E sduType, PDU_HEAD_S *pPduHead, U
             pPduHead->ucSourceNodeId, pPduHead->ucTarNodeId, pPduHead->usOrgSN, pPduHead->usPduSN, usSdulen);            
 #ifdef  DYN_SF_SCHDL	
 		extern void updateMacTput(u16 payloadLen, u8 nextHopId, u8 sduPrioLevel);
-		updateMacTput(usSdulen,nextNodeId, relayDataPriority);
+		/* dropped relay SDU must not become a permanent NW demand */
 		plLog(INF,"CHECK: relay  drop 55 %d id %d \n",usSdulen,nextNodeId);
 #endif		
         return -1;
@@ -5583,7 +5602,7 @@ int addEncrySduDataToSduPendingList(u8 dstNodeId, SDU_TYPE_E sduType, u8 sduData
             dstNodeId, sduType, sduDataPriority, pRxPendingList->head, pRxPendingList->tail);    
 #ifdef  DYN_SF_SCHDL	
 		extern void updateMacTput(u16 payloadLen, u8 nextHopId, u8 sduPrioLevel);
-		updateMacTput(newSduInfo->payloadLen,nextHopNodeId,sduDataPriority);
+		/* dropped encrypted SDU must not become a permanent NW demand */
 		plLog(INF,"CHECK: encry drop 66 %d  id %d \n",newSduInfo->payloadLen,nextHopNodeId);		
 #endif
         return -1;

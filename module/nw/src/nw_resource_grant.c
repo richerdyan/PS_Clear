@@ -61,6 +61,13 @@ extern "C" {
 #define FIDBG_NODE2_TX_STRIDE              (9)
 #define FIDBG_NODE2_TX_BASE                (9)   /* (2*17 + 1*7) % 32 */
 
+/* The adaptive policy below replaces the fixed "give node2 4 RUs" knob with
+   demand/feedback-driven placement.  Keep the knob only as the fallback. */
+#if NW_RG_AM_UM_ADAPT
+#undef  FIDBG_NODE2_MIN_TX_RU
+#define FIDBG_NODE2_MIN_TX_RU              (0)
+#endif
+
 static void release_resource_with_jitter(u8 dstNodeId, u8 number);
 static void schedule_fi_control_sf(void);
 
@@ -450,6 +457,318 @@ static BOOL isExposedResourceReusable(u8 resourceIdx, u8 dstNodeId)
   ****************************************************************************************
   */
 
+#if NW_RG_AM_UM_ADAPT
+/*
+ * ---- feedback opportunity grid (AM links) -------------------------------
+ *
+ * For an AM link the receiver of the data owes ARQ feedback, and that feedback
+ * can ride on:
+ *   - any of the node's own SF1 control cells (control PDU carries feedback
+ *     for every peer), and
+ *   - any data RU granted toward that same peer (a data PDU packs the ARQ
+ *     feedback SDU first).
+ *
+ * The grid is expressed in "RU slots" on the 80 ms ring (32 slots, 2.5 ms
+ * each) so that both kinds of opportunities can be reasoned about together.
+ * What matters for AM throughput is the MAXIMUM gap, not the average: the
+ * TX window (64 SDU) keeps filling during the longest hole.
+ */
+static u32 rg_link_ru_mask(u8 dstNodeId)
+{
+    bandInfosOfLink_t *pLink;
+
+    if((dstNodeId == 0) || (dstNodeId > MAX_NODE_NUM)){
+        return 0;
+    }
+    pLink = &bandInfosOfLocalNode.bandInfosOfLink[dstNodeId - 1];
+    return (pLink->resourceOfUsedMap | pLink->resourceOfWaitUsedMap);
+}
+
+/* Can this control cell also carry an ARQ feedback SDU next to the FI?
+ * At 25 PRB the FI is close to the control TBS, so the FI cell may be unable
+ * to co-pack feedback; a dedicated cell (no FI) always can. */
+static BOOL rg_ctrl_cell_has_arq_room(u8 ctrlKind)
+{
+    u32 ctrlTbs;
+    u32 need;
+
+    if(ctrlKind == 2){
+        return TRUE;
+    }
+    ctrlTbs = nw_sf_get_ctrl_tb_bytes(6);
+    if(ctrlTbs == 0){
+        ctrlTbs = nw_sf_get_byte_num_of_2sfs(6) / 2U;
+    }
+    /* FI payload + ctrl/MAC headers + ARQ feedback SDU + subheader */
+    need = (u32)sizeof(frameResourceInfos_t) + 16U + 24U;
+    return (ctrlTbs >= need);
+}
+
+static u32 rg_ctrl_cell_mask(void)
+{
+    sf_schdl_t (*sfSchdlPtr)[10] = &(get_local_node_infos()->sfAssignMap[0]);
+    u8 curRf = get_local_node_infos()->radioFrame;
+    u32 mask = 0;
+    u8 k;
+    u8 ownIdx = 0;
+
+    if(resourceUnitNum == 0){
+        return 0;
+    }
+    /* Only the cells that schedule_fi_control_sf() can actually arm in this
+     * 8-frame period count: the nearest own cell (FI) plus up to
+     * NW_RG_FB_CTRL_CELLS-1 subsequent own cells.  The first cell is the FI
+     * carrier; it only counts as a feedback opportunity if the FI TBS check
+     * says an ARQ SDU can be co-packed.  The second and later cells are
+     * ARQ-only and always count. */
+    for(k = 0; (k < NW_RG_ALLOC_PERIOD_FRAMES) &&
+                (ownIdx < (u8)NW_RG_FB_CTRL_CELLS); k++){
+        u8 rf = (u8)((curRf + k) % 32);
+        sf_schdl_t *p = &sfSchdlPtr[rf][NW_MESH_SF0_NUM];
+
+        if(((p->action == SF_TX_DATA) && (p->nodeId == 0xff)) ||
+           ((p->action == SF_TX_CTRL_DATA) && (p->ctrlKind != 0))){
+            u8 kind = (ownIdx == 0) ? 1 : 2;
+            if((kind == 2) || rg_ctrl_cell_has_arq_room(kind)){
+                u8 slot = (u8)((((u16)rf * 10U) + 1U) * resourceUnitNum / 80U);
+                mask |= (1UL << (slot % resourceUnitNum));
+            }
+            ownIdx++;
+        }
+    }
+    return mask;
+}
+
+static u8 rg_max_gap_slots(u32 mask)
+{
+    u8 n = resourceUnitNum;
+    u8 i;
+    u8 run = 0;
+    u8 maxRun = 0;
+
+    if(mask == 0){
+        return n;
+    }
+    for(i = 0; i < n; i++){
+        if(mask & (1UL << i)){
+            if(run > maxRun) maxRun = run;
+            run = 0;
+        }else{
+            run++;
+        }
+    }
+    /* close the ring: wrap into the leading zeros */
+    for(i = 0; i < n; i++){
+        if(mask & (1UL << i)){
+            break;
+        }
+        run++;
+    }
+    if(run > maxRun) maxRun = run;
+    return (maxRun > n) ? n : maxRun;
+}
+
+/* How many extra opportunities are needed so that the max gap is <= target?
+ * Greedy: put each virtual opportunity in the middle of the largest hole.
+ * Returns the count and updates *grid (used for tie-breaking/logging). */
+static u8 rg_plan_feedback_extra(u32 *grid, u8 targetSlots)
+{
+    u8 extra = 0;
+    u8 n = resourceUnitNum;
+
+    while((rg_max_gap_slots(*grid) > targetSlots) && (extra < 16)){
+        u8 i;
+        u8 run = 0;
+        u8 start = 0;
+        u8 bestRun = 0;
+        u8 bestMid = 0;
+        u32 g = *grid;
+
+        for(i = 0; i < (u8)(2 * n); i++){
+            u8 idx = (u8)(i % n);
+            if(g & (1UL << idx)){
+                if(run > bestRun){
+                    bestRun = run;
+                    bestMid = (u8)((start + (run / 2)) % n);
+                }
+                run = 0;
+            }else{
+                if(run == 0) start = idx;
+                run++;
+            }
+        }
+        if(run > bestRun){
+            bestRun = run;
+            bestMid = (u8)((start + (run / 2)) % n);
+        }
+        if(bestRun == 0){
+            break;
+        }
+        *grid |= (1UL << bestMid);
+        extra++;
+    }
+    return extra;
+}
+
+static u8 rg_feedback_target_slots(u8 tight)
+{
+    u8 targetMs = tight ? NW_RG_FB_TIGHT_MS : NW_RG_FB_TARGET_MS;
+    return (u8)(((u16)targetMs * resourceUnitNum) / 80U);
+}
+
+static BOOL rg_ru_is_available(u8 resourceIdx, u8 dstNodeId)
+{
+    resourceAllocateStatus_t *p = &resourceAllocateTable[resourceIdx];
+
+    if(resourceIdx >= resourceUnitNum){
+        return FALSE;
+    }
+    /* never re-select an RU already granted/pre-granted to myself */
+    if((p->busy > 0) && (p->nodeId == get_own_node_id())){
+        return FALSE;
+    }
+    if(rg_link_ru_mask(dstNodeId) & (1UL << resourceIdx)){
+        return FALSE;
+    }
+    if((p->busy == 0) && (p->twoHopNodeMap == 0)){
+        return TRUE;
+    }
+    return isExposedResourceReusable(resourceIdx, dstNodeId);
+}
+
+static void rg_reserve_ru(u8 resourceIdx, u8 dstNodeId)
+{
+    resourceAllocateStatus_t *p = &resourceAllocateTable[resourceIdx];
+
+    frameResourceInfos.resourceUnitStatus[resourceIdx].busy = 1;
+    frameResourceInfos.resourceUnitStatus[resourceIdx].ptpFlag = 0;
+    frameResourceInfos.resourceUnitStatus[resourceIdx].srcNodeId = get_own_node_id();
+    frameResourceInfos.resourceUnitStatus[resourceIdx].dstNodeId = dstNodeId;
+
+    p->busy = 1;
+    p->newFlag = 1;
+    p->nodeId = get_own_node_id();
+    p->ptpNodeMap = 0;
+    p->nodeIdFromDstFi = 0;
+    p->reportFiNodeMap |= (1UL << (get_own_node_id() - 1));
+}
+
+/* Allocate "number" RUs for dstNodeId while keeping the feedback grid as even
+ * as possible: each pick minimises the resulting max gap.  Hash order is only
+ * the deterministic tie-breaker (and the anti-collision starting point). */
+static u8 search_available_resource_gap(u8 dstNodeId, u8 number)
+{
+    u8 allocated = 0;
+    u8 n = resourceUnitNum;
+    u8 baseIdx = (u8)((get_own_node_id() * 17U + dstNodeId * 7U) % n);
+    u32 grid = rg_ctrl_cell_mask() | rg_link_ru_mask(dstNodeId);
+    u32 resourceMap = 0;
+    bandInfosOfLink_t *pBandInfosOfLink;
+
+    while(allocated < number){
+        u8 best = 0xFF;
+        u8 bestGap = 0xFF;
+        u8 k;
+
+        for(k = 0; k < n; k++){
+            u8 idx = (u8)(((u16)baseIdx + k) % n);
+            u8 gap;
+
+            if(!rg_ru_is_available(idx, dstNodeId)){
+                continue;
+            }
+            gap = rg_max_gap_slots(grid | (1UL << idx));
+            if(gap < bestGap){
+                bestGap = gap;
+                best = idx;
+            }
+        }
+        if(best == 0xFF){
+            break;
+        }
+        rg_reserve_ru(best, dstNodeId);
+        grid |= (1UL << best);
+        resourceMap |= (1UL << best);
+        allocated++;
+    }
+
+    pBandInfosOfLink = &bandInfosOfLocalNode.bandInfosOfLink[dstNodeId - 1];
+    pBandInfosOfLink->waitingForGrantResourceUnitNum += allocated;
+    pBandInfosOfLink->resourceOfWaitUsedMap |= resourceMap;
+
+    if((pBandInfosOfLink->waitingForGrantResourceUnitNum > 0) ||
+       (pBandInfosOfLink->grantedResourceUnitNum > 0)){
+        bandInfosOfLocalNode.ptpLinkValidMap |= (1UL << (dstNodeId - 1));
+    }else{
+        bandInfosOfLocalNode.ptpLinkValidMap &= (~(1UL << (dstNodeId - 1)));
+    }
+
+    plLog(INF, "FIDBG gapalloc: dst=%u want=%u got=%u map=0x%lx maxgap=%u\r\n",
+        dstNodeId, number, allocated, resourceMap, rg_max_gap_slots(grid));
+    return allocated;
+}
+
+static BOOL rg_any_feedback_active(void)
+{
+    u8 i;
+    u8 myNodeId = get_own_node_id();
+    /* Use the 1-hop map, not bandInfosOfLocalNode.ptpLinkValidMap:
+     * detect_resource_conflict()/confirm_preAllocate_resource() run before
+     * send_frameInformation() and clear ptpLinkValidMap for a link that has
+     * neither granted nor waiting data RUs.  An AM receiver with feedback
+     * carried only by control cells has exactly that state (fbActive=1,
+     * fbRu=0, granted=0), so gating here on ptpLinkValidMap silently skipped
+     * the second control cell and reduced the feedback cadence to 80 ms.
+     */
+    u32 oneHopMap = get_neighbour_list()->nListFor1HopMap & (~(1UL << (myNodeId - 1)));
+
+    for(i = 0; i < MAX_NODE_NUM; i++){
+        bandDemandInfos_t *pDemand = &get_local_node_infos()->dataSfDemand[i];
+        if((oneHopMap & (1UL << i)) == 0){
+            continue;
+        }
+        if((pDemand->amActive) || (pDemand->fbHoldCnt > 0)){
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* Recompute this link's feedback RU need for the current period.
+ *
+ * Returns the minimum total number of RUs the link must hold so that
+ * control-cells + those RUs meet the target cadence (placement-independent).
+ * *curFix returns how many *additional* RUs the CURRENT placement still
+ * needs; if it is > 0 the existing grid is too sparse and the caller should
+ * not release below allocated + *curFix until it is repaired. */
+static u8 rg_update_fb_need(u8 dstNodeId, u8 tight, u8 *curFix)
+{
+    bandDemandInfos_t *pDemand = &get_local_node_infos()->dataSfDemand[dstNodeId - 1];
+    bandInfosOfLink_t *pLink = &bandInfosOfLocalNode.bandInfosOfLink[dstNodeId - 1];
+    u32 ctrlGrid;
+    u32 curGrid;
+    u8 target;
+
+    *curFix = 0;
+    if(!pDemand->amActive){
+        return 0;
+    }
+    target = rg_feedback_target_slots(tight);
+    ctrlGrid = rg_ctrl_cell_mask();
+    curGrid = ctrlGrid | pLink->resourceOfUsedMap | pLink->resourceOfWaitUsedMap;
+
+    /* minimum total from a clean (control-only) grid */
+    {
+        u32 plan = ctrlGrid;
+        u8 minTotal = rg_plan_feedback_extra(&plan, target);
+        /* how many more RUs the current placement needs */
+        u32 planCur = curGrid;
+        *curFix = rg_plan_feedback_extra(&planCur, target);
+        return minTotal;
+    }
+}
+#endif /* NW_RG_AM_UM_ADAPT */
+
 void update_frameInformation_rcvFI(frameResourceInfos_t* pMsg)
 {
     u8  nodeIdOfFI;
@@ -717,6 +1036,25 @@ void confirm_preAllocate_resource()
   *         confirm_preAllocate_resource() firstly
   ****************************************************************************************
   */
+/* Dispatch a demand increase to the AM-aware (max-gap) or UM (spread) picker.
+ * AM RUs must keep the feedback grid even; UM has no feedback and only needs
+ * the RUs spread so that a burst does not wait for one contiguous block. */
+static u8 rg_alloc_new(u8 dstNodeId, u8 number, u8 amActive)
+{
+    if(number == 0){
+        return 0;
+    }
+#if NW_RG_AM_UM_ADAPT
+    if(amActive){
+        return search_available_resource_gap(dstNodeId, number);
+    }
+    return search_available_resource(dstNodeId, 0, number, NW_RG_UM_SPREAD_STRIDE);
+#else
+    (void)amActive;
+    return search_available_resource(dstNodeId, 0, number, 1);
+#endif
+}
+
 void preAllocate_new_resource()
 {
     int i;
@@ -725,20 +1063,63 @@ void preAllocate_new_resource()
     bandDemandInfos_t*         pBandDemandInfos;
     u8 myNodeId = get_own_node_id();
     u8 linkId;
+    u8 startLink;
     u8 totalDemandNum;
     u8 grantedNum;
     u8 waitingNum;
     u8 allocatedTotal;
+    u8 maxStep;
     s16 demandDiff;
     u8 number;
-    u8 startPos;
     u32 oneHopMap = get_neighbour_list()->nListFor1HopMap;
 
     pLocalNodeInfo = get_local_node_infos();
 
-    //in order to guarantee the allocating fairness
-    //to all ptp links, initial value of linkId should be random
-    linkId = 0;    //Currently set to 0 to facilitate debugging
+    /* Rotate the first served link so that, when the RU pool runs dry, no
+       fixed node-id order can starve the higher-numbered neighbours. */
+#if NW_RG_LINK_ROTATION
+    {
+        static u8 s_linkStart = 0;
+        linkId = s_linkStart;
+        s_linkStart = (u8)((s_linkStart + 1) % MAX_NODE_NUM);
+    }
+#else
+    linkId = 0;
+#endif
+    startLink = linkId;
+
+#if NW_RG_AM_UM_ADAPT && (NW_RG_MIN_RU_PER_LINK > 0)
+    /* Fairness floor: every backlogged link gets the minimum grant before any
+       link takes its second RU, so a busy high-demand link cannot starve a
+       low-rate neighbour when the pool runs dry.  Free-only; no preemption. */
+    for(i = 0; i < MAX_NODE_NUM; i++){
+        u8 lid = (u8)((startLink + i) % MAX_NODE_NUM);
+        u8 alloc;
+        u8 floorNum;
+
+        if((lid == (myNodeId - 1)) || ((oneHopMap & (1UL << lid)) == 0)){
+            continue;
+        }
+        pBandDemandInfos = &pLocalNodeInfo->dataSfDemand[lid];
+        pBandInfosOfLink = &bandInfosOfLocalNode.bandInfosOfLink[lid];
+        if(pBandDemandInfos->totalDemandDataSfNum == 0){
+            continue;
+        }
+        alloc = (u8)(pBandInfosOfLink->grantedResourceUnitNum +
+                     pBandInfosOfLink->waitingForGrantResourceUnitNum);
+        floorNum = (pBandDemandInfos->totalDemandDataSfNum < NW_RG_MIN_RU_PER_LINK) ?
+                   pBandDemandInfos->totalDemandDataSfNum : (u8)NW_RG_MIN_RU_PER_LINK;
+        if(alloc < floorNum){
+            rg_alloc_new((u8)(lid + 1), (u8)(floorNum - alloc),
+                         pBandDemandInfos->amActive);
+            update_bandDemand_localNodeBase((u8)(lid + 1));
+        }
+    }
+#endif
+
+    /* the main pass starts at the same rotated link; the floor pass above may
+       already have given some links their first RU */
+    linkId = startLink;
 
     for(i = 0; i < MAX_NODE_NUM; i++){
         
@@ -773,6 +1154,15 @@ void preAllocate_new_resource()
 
                 demandDiff = (s16)totalDemandNum - (s16)allocatedTotal;
 
+#if NW_RG_AM_UM_ADAPT
+                /* UM has no ARQ to hide a slow ramp: a burst may take several
+                   RUs at once.  AM stays at the conservative step because the
+                   window, not the grant, is usually the limit. */
+                maxStep = pBandDemandInfos->amActive ? NW_RG_AM_RAMP_STEP : NW_RG_UM_RAMP_STEP;
+#else
+                maxStep = DEMAND_JITTER_BACKLOG_MAX_STEP;
+#endif
+
                 // FIDBG: per-link alloc decision snapshot
                 if (totalDemandNum != 0 || allocatedTotal != 0)
                 {
@@ -794,22 +1184,30 @@ void preAllocate_new_resource()
 #endif
                 if((totalDemandNum > 0) && (allocatedTotal == 0)){
                     number = totalDemandNum;
-                    if(number > DEMAND_JITTER_BACKLOG_MAX_STEP){
-                        number = DEMAND_JITTER_BACKLOG_MAX_STEP;
+                    if(number > maxStep){
+                        number = maxStep;
                     }
-                    startPos = 0;
-                    search_available_resource(linkId+1, startPos, number, 1);
+                    rg_alloc_new(linkId+1, number, pBandDemandInfos->amActive);
                 }else if((totalDemandNum == 0) && (allocatedTotal > 0)){
-                    release_resource_with_jitter(linkId+1, allocatedTotal);
+                    number = allocatedTotal;
+#if NW_RG_AM_UM_ADAPT
+                    /* A large grant is reclaimed at once (fast re-use by
+                       another link); only a small tail is released gradually
+                       so a short gap in the offered load does not tear down a
+                       burst grant completely. */
+                    if((number > NW_RG_RELEASE_STEP) && (number <= 4)){
+                        number = NW_RG_RELEASE_STEP;
+                    }
+#endif
+                    release_resource_with_jitter(linkId+1, number);
                 }else if(demandDiff > DEMAND_JITTER_BACKLOG_THRESH){
                     //backlog mode: demand significantly exceeds current allocation,
                     //increase faster to clear accumulated data in MAC buffer
                     number = (u8)demandDiff;
-                    if(number > DEMAND_JITTER_BACKLOG_MAX_STEP){
-                        number = DEMAND_JITTER_BACKLOG_MAX_STEP;
+                    if(number > maxStep){
+                        number = maxStep;
                     }
-                    startPos = 0;
-                    search_available_resource(linkId+1, startPos, number, 1);
+                    rg_alloc_new(linkId+1, number, pBandDemandInfos->amActive);
                 }else if(demandDiff > DEMAND_JITTER_HYSTERESIS){
                     //normal hysteresis mode: demand slightly exceeds current allocation,
                     //increase slowly to keep allocation stable
@@ -817,8 +1215,7 @@ void preAllocate_new_resource()
                     if(number > DEMAND_JITTER_MAX_STEP){
                         number = DEMAND_JITTER_MAX_STEP;
                     }
-                    startPos = 0;
-                    search_available_resource(linkId+1, startPos, number, 1);
+                    rg_alloc_new(linkId+1, number, pBandDemandInfos->amActive);
                 }else if(demandDiff < -DEMAND_JITTER_HYSTERESIS){
                     //demand is smaller than current allocation, release resource
                     number = (u8)(-demandDiff - DEMAND_JITTER_HYSTERESIS);
@@ -961,8 +1358,8 @@ u8 search_available_resource(u8 dstNodeId, u8 startPos, u8 number, u8 stride)
 
     //update band alloation information of local node
     pBandInfosOfLink = &bandInfosOfLocalNode.bandInfosOfLink[dstNodeId-1];
-    pBandInfosOfLink->waitingForGrantResourceUnitNum = preAllocatedNum;
-    pBandInfosOfLink->resourceOfWaitUsedMap          = resourceMap;
+    pBandInfosOfLink->waitingForGrantResourceUnitNum += preAllocatedNum;
+    pBandInfosOfLink->resourceOfWaitUsedMap          |= resourceMap;
 
     plLog(INF, "FIDBG search: dst=%d want=%d got=%d map=0x%lx\r\n",
         dstNodeId, number, preAllocatedNum, resourceMap);
@@ -1107,36 +1504,59 @@ static void schedule_fi_control_sf(void)
 {
     sf_schdl_t (*sfSchdlPtr)[10] = &(get_local_node_infos()->sfAssignMap[0]);
     u8 curRf = get_local_node_infos()->radioFrame;
-    int frameIdx;
-    int k;
+    u8 fiFrame = 0xFF;
+    u8 k;
 
-    /* Release an armed cell that is already behind the current frame: its TX
-       slot was missed (finish indication lost) and keeping it armed would
-       block the next period forever. */
-    for(frameIdx = 0; frameIdx < 32; frameIdx++){
-        if(sfSchdlPtr[frameIdx][NW_MESH_SF0_NUM].action == SF_TX_CTRL_DATA){
-            if((u8)frameIdx >= curRf){               
-                return;
-            }
-            sfSchdlPtr[frameIdx][NW_MESH_SF0_NUM].action = SF_TX_DATA;
+    /* The schedule is a 32-frame ring, so "frameIdx >= curRf" cannot tell last
+       period's arm from this period's target (rf6 of the previous period sits
+       at ring offset 6 from rf0).  This function runs exactly once per 80 ms
+       period, so clear every inherited control arm first and re-arm below.
+       It also fixes the old early-return that could skip a period entirely. */
+    for(k = 0; k < 32; k++){
+        sf_schdl_t *pSf = &sfSchdlPtr[k][NW_MESH_SF0_NUM];
+        if(pSf->action == SF_TX_CTRL_DATA){
+            pSf->action = SF_TX_DATA;
+            pSf->ctrlKind = 0;
         }
     }
-    /* Arm the NEAREST own control cell at/after the current frame, so that one
-       FI is transmitted in EVERY allocation period (8 frames).  The previous
-       implementation always armed the lowest frame index (rf2 for node1, rf3
-       for node2, ...), which is only reached once per 32-frame superframe; the
-       peers then had no fresh FI for 3 of the 4 allocation periods and their
-       data RX schedule was wiped (observed RX/TX = 1/4). */
-    for(k = 0; k < 32; k++){
-        frameIdx = (curRf + k) % 32;
+
+    /* Arm the NEAREST own control cell inside the current 8-frame period.
+       (The previous implementation always armed the lowest frame index, which
+       is only reached once per 32-frame superframe.) */
+    for(k = 0; k < NW_RG_ALLOC_PERIOD_FRAMES; k++){
+        u8 frameIdx = (u8)((curRf + k) % 32);
         sf_schdl_t *pSf = &sfSchdlPtr[frameIdx][NW_MESH_SF0_NUM];
         if((pSf->action == SF_TX_DATA) && (pSf->nodeId == 0xff)){
             pSf->action = SF_TX_CTRL_DATA;
-            return;
+            pSf->ctrlKind = 1;
+            fiFrame = frameIdx;
+            break;
         }
     }
-    plLog(ERR,"%s,%s:no control subframe available for FI",__FILE__,__FUNCTION__);
+    if(fiFrame == 0xFF){
+        plLog(ERR,"%s,%s:no control subframe available for FI",__FILE__,__FUNCTION__);
+        return;
+    }
 
+#if NW_RG_AM_UM_ADAPT && (NW_RG_FB_CTRL_CELLS > 1)
+    /* Second control cell: no FI (it is dequeued once), so the PDU carries
+       only ARQ feedback.  This is the "control cell first" half of the AM
+       feedback policy; extra feedback RUs are only added when this cell does
+       not exist (max_node_cnt > 4) or the window needs a 20 ms cadence. */
+    if(rg_any_feedback_active()){
+        for(k = 1; k < NW_RG_ALLOC_PERIOD_FRAMES; k++){
+            u8 frameIdx = (u8)((fiFrame + k) % 32);
+            sf_schdl_t *pSf = &sfSchdlPtr[frameIdx][NW_MESH_SF0_NUM];
+            if((pSf->action == SF_TX_DATA) && (pSf->nodeId == 0xff)){
+                pSf->action = SF_TX_CTRL_DATA;
+                pSf->ctrlKind = 2;
+                plLog(INF, "FIDBG fb cell armed: rf=%u (FI rf=%u)\r\n",
+                    frameIdx, fiFrame);
+                break;
+            }
+        }
+    }
+#endif
 }
 /**
   ****************************************************************************************
@@ -1615,6 +2035,13 @@ void init_tx_rx_sf_schdl(u8 sf0Num, u8 controlSubFrameNum,u8 maxNodeNum)
 
     nodeNumAdj = (u8)((maxNodeNum + 3)/4) * 4;  // nodeNumAdj = round(maxNodeNum/4)*4;
 
+    /* control-cell role marker (0 none, 1 FI, 2 ARQ feedback) */
+    for(i = 0; i < 32; i++){
+        for(j = 0; j < 10; j++){
+            sfSchdlPtr[i][j].ctrlKind = 0;
+        }
+    }
+
     
     for(i = 0; i < 32; i++){
         for(j = 0; j < 10; j++){
@@ -1850,6 +2277,13 @@ static void nw_resource_grant_update_demand(void)
     u8  mcs;
     u32 byteNumOf2Sf;
     u32 ruCnt;
+    u8  need;
+#if NW_RG_AM_UM_ADAPT
+    u8  allocated;
+    u8  fbMin;
+    u8  curFix;
+    u8  tight;
+#endif
 
     for(i = 0; i < MAX_NODE_NUM; i++)
     {
@@ -1859,6 +2293,50 @@ static void nw_resource_grant_update_demand(void)
         }
 
         pBandDemandInfos = &pLocalNodeInfo->dataSfDemand[i];
+
+        /* 1. ARQ feedback liveness.  The MAC reports pending feedback bytes in
+              byte_request_t.arqByteNum; treating them as data demand used to
+              turn 14 B of feedback into one whole RU.  Here they only gate the
+              feedback opportunity, never the data RU count.
+              "amActive" means "this node owes ARQ feedback", so it is driven by
+              feedback bytes only.  The sender's window occupancy (amWinUsed)
+              only tightens the cadence; it must not arm a feedback cell on the
+              sender (which owns no ACK to send).
+              The hold counter keeps the opportunity alive for a couple of
+              periods so one lost report does not silently drop the cell. */
+#if NW_RG_AM_UM_ADAPT
+        tight = 0;
+#endif
+        if(pBandDemandInfos->tatalArqDemandByteNum > 0)
+        {
+            pBandDemandInfos->amActive  = 1;
+            pBandDemandInfos->fbHoldCnt = NW_RG_FB_HOLD_PERIODS;
+#if NW_RG_AM_UM_ADAPT
+            if(pBandDemandInfos->tatalArqDemandByteNum >= NW_RG_FB_TIGHT_BYTES)
+            {
+                tight = 1;
+            }
+#endif
+        }
+        else if(pBandDemandInfos->fbHoldCnt > 0)
+        {
+            pBandDemandInfos->fbHoldCnt--;
+        }
+        if(pBandDemandInfos->fbHoldCnt == 0)
+        {
+            pBandDemandInfos->amActive = 0;
+        }
+#if NW_RG_AM_UM_ADAPT
+        if((pBandDemandInfos->amWinUsed >= NW_RG_FB_TIGHT_WIN) &&
+           (pBandDemandInfos->amActive))
+        {
+            tight = 1;
+        }
+#endif
+        /* consumed once per allocation period; a fresh MAC report refreshes it */
+        pBandDemandInfos->tatalArqDemandByteNum = 0;
+
+        /* 2. data RU demand: AM new/retx + UM, ARQ feedback excluded */
         //mcs = 6;
         mcs = nw_rg_link_alloc_mcs((u8)(i + 1));
         byteNumOf2Sf = nw_sf_get_byte_num_of_2sfs(mcs);
@@ -1867,9 +2345,43 @@ static void nw_resource_grant_update_demand(void)
             byteNumOf2Sf = 1;
         }
         ruCnt = (pBandDemandInfos->tatalDemandDataByteNum + byteNumOf2Sf - 1) / byteNumOf2Sf;
-        pBandDemandInfos->totalDemandDataSfNum = (ruCnt > 255) ? 255 : (u8)ruCnt;
-        
-        plLog(INF,"resource_grant_demand-node %d: totalDataByteNum %lu, ruCnt %lu\r\n",i,pBandDemandInfos->tatalDemandDataByteNum,ruCnt);
+        need = (ruCnt > 255) ? 255 : (u8)ruCnt;
+
+#if NW_RG_AM_UM_ADAPT
+        /* 3. feedback grid: own control cells first; only the remaining
+              max-gap hole is covered by extra (data-carrying) RUs. */
+        fbMin = rg_update_fb_need((u8)(i + 1), tight, &curFix);
+        pBandDemandInfos->fbRuNeed = fbMin;
+        if(pBandDemandInfos->amActive)
+        {
+            allocated = (u8)(bandInfosOfLocalNode.bandInfosOfLink[i].grantedResourceUnitNum +
+                             bandInfosOfLocalNode.bandInfosOfLink[i].waitingForGrantResourceUnitNum);
+            /* minimum total for the target cadence */
+            if(need < fbMin)
+            {
+                need = fbMin;
+            }
+            /* if the current placement is still too sparse, add RUs instead of
+               releasing down to the minimum; once repaired, curFix becomes 0
+               and the normal demand hysteresis can release again. */
+            if(curFix > 0)
+            {
+                u8 fixTotal = (u8)(allocated + curFix);
+                if(need < fixTotal)
+                {
+                    need = fixTotal;
+                }
+            }
+        }
+#else
+        pBandDemandInfos->fbRuNeed = 0;
+#endif
+        pBandDemandInfos->totalDemandDataSfNum = need;
+
+        plLog(INF,"resource_grant_demand-node %d: totalDataByteNum %lu, ruCnt %lu, dataRu %u, fbActive %u, fbRu %u, totalRu %u, retxMax %u, amWin %u\r\n",
+            i, pBandDemandInfos->tatalDemandDataByteNum, ruCnt, (u8)ruCnt,
+            pBandDemandInfos->amActive, pBandDemandInfos->fbRuNeed, need,
+            pBandDemandInfos->has_retx_cnt, pBandDemandInfos->amWinUsed);
 
     }
 }
@@ -1905,6 +2417,17 @@ void nw_resource_grant_init(u8 maxNodeNum)
     init_sfType_constant(gapNum);
     generate_resourceUnitMapTable(sf0Num, controlSubFrameNum);
     init_tx_rx_sf_schdl(sf0Num, controlSubFrameNum, maxNodeNum);
+
+    plLog(INF, "FIDBG rg cfg: adapt=%d ctrlCells=%d targetMs=%d tightMs=%d tightBytes=%d tightWin=%d\r\n",
+        (int)NW_RG_AM_UM_ADAPT, (int)NW_RG_FB_CTRL_CELLS, (int)NW_RG_FB_TARGET_MS,
+        (int)NW_RG_FB_TIGHT_MS, (int)NW_RG_FB_TIGHT_BYTES, (int)NW_RG_FB_TIGHT_WIN);
+#if NW_RG_AM_UM_ADAPT
+    plLog(INF, "FIDBG rg room: ctrlTb=%u fi=%u need=%u arqRoom=%u\r\n",
+        (unsigned int)nw_sf_get_ctrl_tb_bytes(6),
+        (unsigned int)sizeof(frameResourceInfos_t),
+        (unsigned int)(sizeof(frameResourceInfos_t) + 16U + 24U),
+        (unsigned int)rg_ctrl_cell_has_arq_room(1));
+#endif
 
     memset(&bandInfosOfLocalNode, 0, sizeof(bandInfosOfLocalNode));
     memset(&frameResourceInfos, 0, sizeof(frameResourceInfos));

@@ -69,14 +69,14 @@ extern "C" {
 #define NW_RG_FB_TIGHT_MS              (20)
 #endif
 #ifndef NW_RG_FB_TIGHT_WIN
-#define NW_RG_FB_TIGHT_WIN             (96)   /* 3/4 of TX_AM_ARQ_MAX_WIN_LEN=128 */
+#define NW_RG_FB_TIGHT_WIN             (48)   /* 3/4 of TX_AM_ARQ_MAX_WIN_LEN=64 */
 #endif
 /* Feedback-limited proxy when the window occupancy is not visible locally.
  * The 40 ms grid supports 64 SDU / 40 ms = 12.8 Mbps; above that the sender
  * fills its window before the next feedback chance, so switch to 20 ms.
  * 12.8 Mbps at 1 KB/SDU = 128 AM PDUs per 80 ms = 128 x 14 B of reports. */
 #ifndef NW_RG_FB_TIGHT_BYTES
-#define NW_RG_FB_TIGHT_BYTES           (2816) /* 128 x MAX_ARQ_PAYLOAD_SIZE(22) */
+#define NW_RG_FB_TIGHT_BYTES           (1792) /* 128 x MAX_ARQ_PAYLOAD_SIZE(14) */
 #endif
 
 /* Keep the feedback grid alive this many 80 ms periods after the last ARQ

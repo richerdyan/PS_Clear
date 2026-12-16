@@ -244,9 +244,9 @@ typedef enum
 #define RLC_AM_COMPLETED_PDU    1  /*CF == 1*/
 #define RLC_AM_INCOMPLETED_PDU  0  /*CF == 0*/
 #ifdef PC_TEST
-#define RLC_BIT_WINDOW_SIZE (128)  /*10bit sn, used in UM and AM*/
+#define RLC_BIT_WINDOW_SIZE (64)  /*10bit sn, used in UM and AM*/
 #else
-#define RLC_BIT_WINDOW_SIZE (128)  /*10bit sn, used in UM and AM*/
+#define RLC_BIT_WINDOW_SIZE (64)  /*10bit sn, used in UM and AM*/
 #endif
 #define RLC_REORDER_WINDOW_SIZE   512
 #define RLC_BIT_SN_MODULUS   1024     /*10bit sn, used in UM and AM*/

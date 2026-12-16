@@ -1942,7 +1942,7 @@ void drlc_getArqFeedbackInfo(u8 nodeId, BOOL *hasArqInfo, tArqFeedBackSduInfo* p
      #endif
 
          //one map with 16 bit 
-         u8 feedback_num = (diff_sn == 0) ? 0 : ((diff_sn - 1) >> 4);   //0~7
+         u8 feedback_num = (diff_sn == 0) ? 0 : ((diff_sn - 1) >> 4);   //0~3
          pstFeedBackInfo->sduFeedBackMapNumIdx = feedback_num;
 
          //1: nack, not received;   0: ack, received completed

@@ -1108,10 +1108,6 @@ void Trace_RX_TX_ARQ_FEEDBACK_MSG(u32* msgBodyPtr)
     plLog(DBG,"feedBackMap[1] =0x%x", Peer_msg->feedBackMap[1]);//Output structure RX_TX_ARQ_FEEDBACK_MSG_S's parameter feedBackMap[1]
     plLog(DBG,"feedBackMap[2] =0x%x", Peer_msg->feedBackMap[2]);//Output structure RX_TX_ARQ_FEEDBACK_MSG_S's parameter feedBackMap[2]
     plLog(DBG,"feedBackMap[3] =0x%x", Peer_msg->feedBackMap[3]);//Output structure RX_TX_ARQ_FEEDBACK_MSG_S's parameter feedBackMap[3]
-    plLog(DBG,"feedBackMap[4] =0x%x", Peer_msg->feedBackMap[4]);//Output structure RX_TX_ARQ_FEEDBACK_MSG_S's parameter feedBackMap[4]
-    plLog(DBG,"feedBackMap[5] =0x%x", Peer_msg->feedBackMap[5]);//Output structure RX_TX_ARQ_FEEDBACK_MSG_S's parameter feedBackMap[5]
-    plLog(DBG,"feedBackMap[6] =0x%x", Peer_msg->feedBackMap[6]);//Output structure RX_TX_ARQ_FEEDBACK_MSG_S's parameter feedBackMap[6]
-    plLog(DBG,"feedBackMap[7] =0x%x", Peer_msg->feedBackMap[7]);//Output structure RX_TX_ARQ_FEEDBACK_MSG_S's parameter feedBackMap[7]
     plLog(DBG,"receiveWindows =0x%x", Peer_msg->receiveWindows);//Output structure RX_TX_ARQ_FEEDBACK_MSG_S's parameter receiveWindows
     plLog(DBG,"rsv =0x%x", Peer_msg->rsv);//Output structure RX_TX_ARQ_FEEDBACK_MSG_S's parameter rsv
     /*Mark the end of this msg output*/

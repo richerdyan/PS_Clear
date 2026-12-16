@@ -121,7 +121,7 @@ txMacSduStatistics_t    g_txMacSduStatistics = {0};
 
 
 extern arqRptCtrl_t g_ArqRptCtrl;
-const u16 MAX_ARQ_PAYLOAD_SIZE = (4<<1)  \
+const u16 MAX_ARQ_PAYLOAD_SIZE = (8<<1)  \
              + ARQ_FEEDBACK_SDU_INFO_FIX_PART_LEN;
 
 u8 g_maxAmArqTxTimes = MAX_AM_ARQ_TX_TIMES;
@@ -1785,9 +1785,9 @@ static inline void txMacSysDbgArqMsg(RX_TX_ARQ_FEEDBACK_MSG_S* msg){
     plLog(TX_MAC_SYS_DBG_LVL, "ArqInfo-2(FbMap): %d,%d,%d,%d",  msg->feedBackMap[0], msg->feedBackMap[1], msg->feedBackMap[2], msg->feedBackMap[3]);
 #else
     plLog(TX_MAC_SYS_DBG_LVL, 
-        "Rx ArqInfo(T->R; SN/MN): %d=>%d; %d,%d,%d,%d (FbMap): %d,%d,%d,%d", 
+        "Rx ArqInfo(T->R; SN/MN): %d=>%d; %d,%d,%d,%d (FbMap): %d,%d,%d,%d,%d,%d,%d,%d", 
         msg->sendID, msg->receiveID, msg->sduSN, msg->sduFeedBackMapNumIdx, msg->receiveWindows, msg->rsv,
-        msg->feedBackMap[0], msg->feedBackMap[1], msg->feedBackMap[2], msg->feedBackMap[3]);
+        msg->feedBackMap[0], msg->feedBackMap[1], msg->feedBackMap[2], msg->feedBackMap[3], msg->feedBackMap[4], msg->feedBackMap[5], msg->feedBackMap[6], msg->feedBackMap[7]);
 #endif
 }
 
@@ -3801,9 +3801,9 @@ void fillArqFeedbackSdu(u8 nodeId, macPduInfo_t* pMacPduInfo, u32* pRemainingLen
             *pRemainingLen = currLenCapacity - totalLen;
 
             plLog(TX_MAC_SYS_DBG_LVL, 
-                "Tx ArqInfo(T->R; SN/MN): %d=>%d; %d,%d,%d,%d (FbMap): %d,%d,%d,%d", 
+                "Tx ArqInfo(T->R; SN/MN): %d=>%d; %d,%d,%d,%d (FbMap): %d,%d,%d,%d,%d,%d,%d,%d", 
                 pData->sendID, pData->receiveID, pData->sduSN, pData->sduFeedBackMapNumIdx, pData->receiveWindows, 
-                pData->rsv, pData->feedBackMap[0], pData->feedBackMap[1], pData->feedBackMap[2], pData->feedBackMap[3]);
+                pData->rsv, pData->feedBackMap[0], pData->feedBackMap[1], pData->feedBackMap[2], pData->feedBackMap[3], pData->feedBackMap[4], pData->feedBackMap[5], pData->feedBackMap[6], pData->feedBackMap[7]);
                         
         }else{
             *pFillSts = 2;
@@ -4150,7 +4150,7 @@ void mac_arq_feedback_msg_hdl(RX_TX_ARQ_FEEDBACK_MSG_S* msg)
         return;
     }
 #endif
-    u16 wordNum = msg->sduFeedBackMapNumIdx+1; // 0-3 to 1-4
+    u16 wordNum = msg->sduFeedBackMapNumIdx+1; // 0-7 to 1-8
     u16 maxIter = wordNum << 4; // wordNum * 16
     u16 iter = 0;
     BOOL isValidArq = FALSE;
@@ -4160,13 +4160,23 @@ void mac_arq_feedback_msg_hdl(RX_TX_ARQ_FEEDBACK_MSG_S* msg)
        return;
     }
 
+    /* msg->sduSN is the receiver's first missing SDU (VR_R). setAmArqAckRange only
+       ACKs the SDUs before it. If the bitmap does not carry a NACK for this SDU
+       (e.g. feedBackMap is all zero), mark it here so the ARQ window does not
+       stall until the 100ms retransmission timer. */
+    if(!isSetBitmap64(0, msg->feedBackMap))
+    {
+        u16 firstMissingOffset = 0;
+        (void)setAmArqNack(msg->sendID, msg->sduSN, &firstMissingOffset);
+    }
+
     //reset g_maxAmArqTxTimes after reciving valid arq_feedback
     g_maxAmArqTxTimes = MAX_AM_ARQ_TX_TIMES;
 
     u16 cmpMap[32] = {0};
 
     if(memcmp(msg->feedBackMap, cmpMap, 32 * sizeof(u16)) == 0){
-        plLog(DBG, "feedBackMap is empty, all sdu is received"); 
+        plLog(DBG, "feedBackMap is empty (no bitmap NACK), first missing SN:%u", msg->sduSN);
     }
     else{
         u16 offset = 0;
@@ -4710,6 +4720,12 @@ void fillDataPduUm(u8 tbBitmap, u32 maxtbsize, u8 targetNodeId, u8* dataBuffer[2
 
         // 5. Fill AM pending SDU
         fillAmPendingListSduIntoPduOpt(targetNodeId, &g_macPduInfo[dataBufferId], &remainingLen, &fillStatus);
+        if ((g_macPduInfo[dataBufferId].dataSduCnt == 0) &&
+            (g_macPduInfo[dataBufferId].arqSduCnt == 0))
+        {
+            pdu_size[dataBufferId] = 0;
+            break;
+        }
         if (fillStatus!=2)
         {
             pdu_size[dataBufferId] = maxtbsize - remainingLen;

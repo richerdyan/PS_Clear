@@ -385,6 +385,12 @@ void nw_node_search_expire(void);
 /// <returns></returns>
 u8   start_find_net(reset_cause reason);
 
+/// <summary>
+/// multi-hop: resolve dual-root (two nodes both self-elected); the smaller nodeId
+/// keeps root, the larger downgrades to leaf and re-joins.
+/// </summary>
+void nw_dual_root_resolve(void);
+
 // only for GTEST test frame to run case.
 void running_case(void);
 

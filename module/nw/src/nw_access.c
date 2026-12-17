@@ -69,7 +69,8 @@ u32 bea_recv_time_dura = NODE_RECV_BEACON_TMR_DURA;
 u32 w_join_cnf_time_dura = JOIN_NW_DURA;
 u32 bea_mon_ticks = 0;  //to check the beacon alive counters
 u8 running_case_mark = 0;
-#define ROOT_RESEL_BASE  (10)   /* multi-hop: base search-exhaustion rounds before root self-election */
+#define ROOT_RESEL_CONFIRM  (1)   /* multi-hop: confirm-window rounds before the min online node self-elects */
+#define ROOT_RESEL_SEARCH_DURA  (TIME_TO_TICKS(32*10))   /* multi-hop: re-election search round = 1 superframe (320ms) */
 ra_st  nw_st = NW_INIT;
 bool has_join_network = FALSE;
 u8  rootNodeId = 1;             /* running root id (multi-hop root re-election); init = NVM nodeId==1 */
@@ -1061,13 +1062,40 @@ do \
     /// </summary>
     /// <param name=""></param>
     u8 search_count = 0;
+    /* multi-hop: smallest online node id (bit0=node1); 0 = no online node known */
+    static u8 get_min_online_node_id(void)
+    {
+        u32 hb = get_topology()->heartbeat;
+        for (u8 i = 1; i <= MAX_NODE_NUM; i++)
+        {
+            if (hb & (1UL << (i - 1)))
+                return i;
+        }
+        return 0;
+    }
     void nw_node_search_expire(void)
     {       
 #ifdef PC_TEST	
         u8 ownNodeId = get_own_node_id();
 #endif
+        u8 myId = get_own_node_id();
+        u8 minOnline = get_min_online_node_id();
+        u8 confirmRounds = (minOnline == 0) ? myId : ROOT_RESEL_CONFIRM;
+
+        /* re-election uses a shorter search round (1 superframe = 320ms) for a fast confirm window */
+        node_search_w_time_dura = ROOT_RESEL_SEARCH_DURA;
+
+        /* not the smallest online node: defer, keep searching */
+        if ((minOnline != 0) && (minOnline < myId))
+        {
+            plLog(INF, "MeshSync: root resel defer minOnline=%d myId=%d\n", minOnline, myId);
+            nw_st = NW_L1C_READY;
+            start_find_net(ALL_NODES_LOST);
+            return;
+        }
+
         // static u8 toCnt = 0;
-        if (search_count++ < (ROOT_RESEL_BASE + get_own_node_id()))
+        if (search_count++ < confirmRounds)
         {
 #ifdef PC_TEST
             if(   ((default_nw_type == NW_D2D) || (default_nw_type == NW_STAR)  || (default_nw_type == NW_MESH) || (default_nw_type == NW_MESH_D2D)) 
@@ -1076,8 +1104,8 @@ do \
                 search_count = 0;
             }
 #else
-            /* multi-hop root re-election: do NOT reset search_count, let it accumulate
-               so the node self-elects as root after ROOT_RESEL_BASE + myId rounds. */
+            /* multi-hop root re-election: keep accumulating search_count for the
+               confirm window; only the min online node self-elects after it. */
 #endif
 
             //and then start finding network
@@ -1129,9 +1157,9 @@ do \
             calcNextMomentOfSysClkAdj(0);     //recalc next adjustment time
             //call the API to initialize the central node.
 #else
-            /* multi-hop root re-election: lowest nodeId self-elects as the new root. */
-            plLog(INF, "MeshSync: root resel node %d self-elects as root\n", get_own_node_id());
-            rootNodeId = get_own_node_id();
+            /* multi-hop root re-election: the min online node self-elects as the new root. */
+            plLog(INF, "MeshSync: root resel node %d self-elects as root\n", myId);
+            rootNodeId = myId;
             deactive_all_nw_timers();   /* stop search timers + set nw_st = NW_L1C_READY */
             count = 0;
             centra_node_init();
@@ -1152,6 +1180,33 @@ do \
             create_network();
             calcNextMomentOfSysClkAdj(0);
 #endif
+        }
+    }
+
+    /* multi-hop: dual-root resolution — if I'm root and a smaller node is also root, downgrade myself */
+    void nw_dual_root_resolve(void)
+    {
+        u8 myId = get_own_node_id();
+        topo_t* topoPtr = get_topology();
+
+        /* only a real root (in NW_CENTRAL_SENDING_BEACON, set by create_network())
+           participates in dual-root resolution.  Do NOT use role==CENTRA_NODE here:
+           CENTRA_NODE is 0x00, so a still-joining node's zero-initialized role
+           would be mistaken for a root and falsely downgrade. */
+        if (nw_st != NW_CENTRAL_SENDING_BEACON)
+            return;
+
+        for (u8 k = 1; k < myId; k++)
+        {
+            if ((topoPtr->role[k - 1] == CENTRA_NODE) && (topoPtr->heartbeat & (1UL << (k - 1))))
+            {
+                plLog(INF, "MeshSync: dual root self(%d) downgrades, other root=%d\n", myId, k);
+                set_own_node_role(LEAF_NODE);
+                rootNodeId = k;
+                nw_st = NW_L1C_READY;
+                start_find_net(ALL_NODES_LOST);
+                return;
+            }
         }
     }
 

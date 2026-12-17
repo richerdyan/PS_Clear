@@ -44,7 +44,7 @@
 
 
 
-#define  ACTIVE_STATE_TIMEOUT_IN_SUPF             (2)             ///< judge that neighbor node has leaved when timer timeout
+#define  ACTIVE_STATE_TIMEOUT_IN_SUPF             (1)             ///< judge that neighbor node has leaved when timer timeout
 
 #define  MAX_HOP_UPG_RELAY                        (9)
 

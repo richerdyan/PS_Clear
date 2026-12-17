@@ -729,6 +729,9 @@ typedef struct
 #endif
     u8      acc_node_addr[MAC_ADDR_LEN];
     s16     ta;
+    s16     father_ta_adj;      /* multi-hop sync: father's cumulated TA to centra */
+    u8      father_clock_rank;  /* multi-hop sync: father's hop count to root */
+    u8      reserve2;
 	u32     rand_value;
 	u32     master_clk;
 	u32     offset;

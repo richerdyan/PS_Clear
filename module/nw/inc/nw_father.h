@@ -21,6 +21,7 @@ extern "C" {
 
 #define WAIT_NEW_FATHER_ACK_DURA TIME_TO_TICKS(320*10)
 	u32 clock_backtrack(u8 start_node, u32 check_node);
+	s8 cal_clk_rank(u8 node);
 	s8 father_lost_update_msg_hdl(void*);
 	u8 search_new_father(u8 local, u8 old_father);
 	s8 waite_newfather_tmr_expire(void);

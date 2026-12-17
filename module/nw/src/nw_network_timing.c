@@ -190,14 +190,11 @@ void update_rcvWindowAndDelayN2L_measureReport(L1C_NW_MEASUREMENT_REPORT_S * msg
   * 
   ****************************************************************************************
   */
-BOOL update_ReferenceClock_rcvMsg2(s16 ta)
+BOOL update_ReferenceClock_rcvMsg2(s16 ta, s16 fatherTaAdj, u8 fatherRank)
 {
     //u8   nodeId;
     s16  refClockAdj;        //adjust amount of reference clock
     localNodeInfos_t *pLocalNodeInfo;
-    nNodefor1Hop_t*  pNodefor1Hop;
-    neighborList_t*  pNeighborList;
-    u8   fatherId;
     BOOL ret = 1;
     //msg_head_struct_t msg = {0};
 
@@ -211,18 +208,14 @@ BOOL update_ReferenceClock_rcvMsg2(s16 ta)
       //update txTaAdj,not worry read and write confilct of nodeInfoBase
       //other module not use read and write this parameter
       pLocalNodeInfo = get_local_node_infos();
-      fatherId       = pLocalNodeInfo->fatherNodeId;
 
-      //get father node information
-      pNeighborList = get_neighbour_list();
-      pNodefor1Hop  = &pNeighborList->node1Hop[fatherId-1];
-
-      if(isNwSysClkAdjFrame()){
-        //global system clock adjust moment, revise system clock adjust amount based on father node
-        pLocalNodeInfo->txTaAdj = refClockAdj + pNodefor1Hop->txTaAdj;
-      }else{
-       pLocalNodeInfo->txTaAdj = refClockAdj;  //note: original defintion of txTaAdj is u16, suggestion modify to s16
-      }
+      /* multi-hop sync: local offset + father's cumulated TA to centra.
+         (replaces the old isNwSysClkAdjFrame()-only accumulation, so a 2+ hop
+          node is absolutely aligned to the centra at join time.) */
+      pLocalNodeInfo->txTaAdj = refClockAdj + fatherTaAdj;
+      pLocalNodeInfo->layer   = fatherRank + 1;
+      plLog(INF, "MeshSync: rcvMsg2 ta=%d fatherTaAdj=%d fatherRank=%d -> txTaAdj=%d layer=%d\n",
+            ta, fatherTaAdj, fatherRank, pLocalNodeInfo->txTaAdj, pLocalNodeInfo->layer);
  
       pLocalNodeInfo->updateRefClkEn = 1;   //note: add this parameter to localNodeInfos_t structure
 
@@ -241,7 +234,7 @@ BOOL update_ReferenceClock_rcvMsg2(s16 ta)
         msgBodyTa->targetFrame = pLocalNodeInfo->radioFrame;
         msgBodyTa->targetSubframe = pLocalNodeInfo->subframe+1;
         plLog(INF,"TA:%s:srf,rf,sf,target_rf,target_sf(%d,%d,%d,%d,%d),ta,fatherTa,adjust ref_clk(%d,%d,%d)",__FUNCTION__,get_l1c_superframe(),
-                 get_l1c_sfn(),get_l1c_sf(),msgBodyTa->targetFrame,msgBodyTa->targetSubframe,ta,pNodefor1Hop->txTaAdj,msgBodyTa->timeAdjust);
+                 get_l1c_sfn(),get_l1c_sf(),msgBodyTa->targetFrame,msgBodyTa->targetSubframe,ta,fatherTaAdj,msgBodyTa->timeAdjust);
 
         ps_SendMsg(NW_TASK_ID, NW_L1C_TA_ADJUST_IND, L1C_TASK_ID, (u32*)msgBodyTa, sizeof(NW_L1C_TA_ADJUST_IND_MSG_S));
       }else{

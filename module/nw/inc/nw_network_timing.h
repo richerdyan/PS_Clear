@@ -34,7 +34,7 @@ void estab_rcvWindow_nodeInfoMsg(L1C_NW_NODE_INFO_MSG_S* msgBody);
 void update_rcvWindowAndDelayN2L_measureReport(L1C_NW_MEASUREMENT_REPORT_S * msgBody);
 
 //update reference clock when nw layer recieve MSG2 message
-BOOL update_ReferenceClock_rcvMsg2(s16 ta);
+BOOL update_ReferenceClock_rcvMsg2(s16 ta, s16 fatherTaAdj, u8 fatherRank);
 
 //update receive window offset of all 1hop neighbor nodes when receive msg2 message
 void update_rcvWindow_rcvMsg2();

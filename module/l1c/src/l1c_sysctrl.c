@@ -128,7 +128,7 @@ void l1c_send_period_measment_report()
              if (((nodebitmap & 0x1) != 0) && ((g_meas_report_table[i].itemBitmap.measBitmap & 0xf) != 0))
             {
                 //fill report struct for app
-                msgbody->nodeid_bitmap |= (i << 1);
+                msgbody->nodeid_bitmap |= (1 << i);
                 // memcpy(&msgbody->quality[i], &g_meas_report_table[i], sizeof(channel_quality));
                 msgbody->quality[i].itemBitmap.measBitmap = g_meas_report_table[i].itemBitmap.measBitmap;
                 msgbody->quality[i].cqi = g_meas_report_table[i].cqi;

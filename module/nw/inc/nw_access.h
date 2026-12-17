@@ -56,6 +56,7 @@ typedef enum ra_st
     NW_W_UPDATE_RECV_WIN_MSG2,  //recving msg2 and wait timing sf7 to update recv win.
     NW_BE_RUNNING,        //non-master node join successfully
     NW_BE_RUNNING_NODE_RESEL,    //RESEL another node for father.
+    NW_WAIT_ROOT_RESEL,   //root lost: waiting for root re-election (multi-hop mesh)
 
     //central node st
     NW_CENTRAL_NODE_ST = 0x20,

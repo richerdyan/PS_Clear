@@ -226,8 +226,30 @@ extern "C" {
         u8 n = 0;
         for (u8 m = 0; m < MAX_NODES_IN_SON; m++)
         {
+            /* Use the route table hop count as the primary source.  The
+             * path[]/prev[] arrays are rebuilt by routing-table maintenance
+             * and can be stale when the MAC fills a relay header, which made
+             * a two-hop 2->1->3 packet carry routeHopRemains=0 and get
+             * discarded by rx_send_data_to_tx(). */
             n = get_path_hop(m);
+            if (rtable[m].hopCount > n)
+            {
+                n = rtable[m].hopCount;
+            }
+            if ((rtable[m].hopCount > 0) && (rtable[m].nextHop != (u8)m) && (n < 2))
+            {
+                n = 2;
+            }
             max_hop = (max_hop >= n) ? max_hop : n;
+        }
+        /* Routing maintenance can briefly expose an incomplete distance
+         * table while a relay is being forwarded.  Never shrink the header
+         * allowance below the configured domain width - 1; this is an upper
+         * bound (packets still use their real destination/next hop), and it
+         * prevents a valid two-hop relay from carrying routeHopRemains=0. */
+        if ((max_node_cnt > 1U) && (max_hop < (u8)(max_node_cnt - 1U)))
+        {
+            max_hop = (u8)(max_node_cnt - 1U);
         }
         return max_hop;
     }

@@ -214,6 +214,9 @@ extern "C" {
 #ifndef NW_RG_CENTRAL_MASTER_TIMEOUT_PERIODS
 #define NW_RG_CENTRAL_MASTER_TIMEOUT_PERIODS (4)
 #endif
+#ifndef NW_RG_CENTRAL_PARENT_TIMEOUT_PERIODS
+#define NW_RG_CENTRAL_PARENT_TIMEOUT_PERIODS (4)
+#endif
 /* Periods between master grant issue and its activation.  A plan is relayed
  * one hop per period; the hold count lets all nodes in a multi-hop tree apply
  * the same epoch together. */

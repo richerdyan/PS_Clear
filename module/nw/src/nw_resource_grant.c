@@ -13,6 +13,7 @@
 #include "node_infos_base.h"
 #include "nw_resource_grant.h"
 #include "nw_access.h"
+#include "routing.h"
 #include "nw_sf_scheduler.h"
 #include "mac_common.h"
 #include "psinterface.h"
@@ -151,6 +152,8 @@ static u8  s_centralMasterSeen;
 static u16 s_centralMasterLastRxPeriod;
 static u16 s_centralPeriodCounter;
 static u8  s_neighborParent[MAX_NODE_NUM];
+static u8  s_neighborFiSeen[MAX_NODE_NUM];
+static u16 s_neighborLastFiPeriod[MAX_NODE_NUM];
 static u32 s_centralDescendantMap;
 
 extern u8 find_nexthop(u8 dest);
@@ -184,6 +187,74 @@ static u8 rg_central_parent_node(void)
         parent = 0;
     }
     return parent;
+}
+
+static u8 rg_central_tree_max_depth(void)
+{
+    u8 myId = get_own_node_id();
+    u8 maxDepth = 0;
+    u8 i;
+
+    for(i = 1; (i <= NW_RG_CENTRAL_MAX_NODES) && (i <= max_node_cnt); i++)
+    {
+        RoutingTableEntry *pEntry;
+        if(i == myId)
+        {
+            continue;
+        }
+        pEntry = find_route_entry((u8)(i - 1U));
+        if((pEntry != NULL) && (pEntry->hopCount > maxDepth) &&
+           (pEntry->hopCount < 0xFEU))
+        {
+            maxDepth = pEntry->hopCount;
+        }
+    }
+    if(maxDepth == 0)
+    {
+        maxDepth = (max_node_cnt > 1U) ? (u8)(max_node_cnt - 1U) : 1U;
+    }
+    return maxDepth;
+}
+
+static void rg_central_rebuild_descendants(void)
+{
+    u8 i;
+    u8 myId = get_own_node_id();
+    s_centralDescendantMap = 0;
+    for(i = 0; i < NW_RG_CENTRAL_MAX_NODES; i++)
+    {
+        if((i != (u8)(myId - 1U)) && (s_neighborParent[i] == myId))
+        {
+            s_centralDescendantMap |= (1UL << i);
+        }
+    }
+}
+
+static void rg_central_take_coordinator(u8 failedParent, const char *pReason)
+{
+    u8 myId = get_own_node_id();
+    if((myId == 0) || (myId > NW_RG_CENTRAL_MAX_NODES))
+    {
+        return;
+    }
+    if((failedParent >= 1U) && (failedParent <= MAX_NODE_NUM))
+    {
+        memset(&s_neighborDemandInfo[failedParent - 1U], 0,
+               sizeof(s_neighborDemandInfo[failedParent - 1U]));
+        s_centralDescendantMap &= ~(1UL << (failedParent - 1U));
+    }
+    s_centralCoordinatorId = myId;
+    s_centralPendingValid = 0;
+    s_centralCooldown = 0;
+    s_centralMasterSeen = 1;
+    s_centralMasterLastRxPeriod = s_centralPeriodCounter;
+    if(s_centralAppliedValid)
+    {
+        s_centralEpochSeq = s_centralAppliedEpoch;
+    }
+    plLog(INF, "FIDBG central coordinator: node=%u take over (%s, failedParent=%u)\r\n",
+        (unsigned int)myId, (pReason != NULL) ? pReason : "tree",
+        (unsigned int)failedParent);
 }
 
 static u8 rg_central_link_id(u8 src, u8 dst)
@@ -4527,6 +4598,10 @@ static void rg_central_compute_pending(void)
                 {
                     demandRu = (u8)(demandRu - pDemand->fbRuNeed);
                 }
+                /* Feedback is carried by the MAC's AM ARQ path even though
+                 * the generic data-RU utilization counter does not count it.
+                 * Keep the feedback direction active when the peer needs
+                 * feedback; removing it drops the AM window and throughput. */
                 activeLink = (demandBytes >= NW_RG_FAIR_MIN_FLOW_BYTES) ||
                              ((demandRu != 0) && peerNeedsFb &&
                               (pDemand->fbRuNeed > 0));
@@ -4552,6 +4627,9 @@ static void rg_central_compute_pending(void)
                 {
                     demandRu = pInfo->fbRu[dst - 1];
                 }
+                /* Feedback-only links are real AM links: the MAC uses the
+                 * granted RUs for ARQ feedback even though data-RU counters
+                 * report used=0.  Keep them active. */
                 activeLink = (demandBytes >= NW_RG_FAIR_MIN_FLOW_BYTES) ||
                              hasFeedback;
             }
@@ -4684,9 +4762,11 @@ static void rg_central_compute_pending(void)
         s_centralPendingEpoch = ++s_centralEpochSeq;
     }
     s_centralPendingValid = 1;
-    s_centralPendingHold = (max_node_cnt > 1U) ?
-                           (u8)(max_node_cnt - 1U) :
-                           (u8)NW_RG_CENTRAL_HOLD_PERIODS;
+    s_centralPendingHold = rg_central_tree_max_depth();
+    if(s_centralPendingHold == 0)
+    {
+        s_centralPendingHold = 1;
+    }
     plLog(INF, "FIDBG central plan: master=%u epoch=%u active=%u hold=%u\r\n",
         (unsigned int)myId, (unsigned int)s_centralPendingEpoch,
         (unsigned int)active, (unsigned int)s_centralPendingHold);
@@ -4708,6 +4788,15 @@ static void rg_central_rx_grant(const frameResourceInfos_t* pMsg)
     if(myId == incomingMaster)
     {
         return;
+    }
+    if(pMsg->centralRelay)
+    {
+        u8 expectedParent = rg_central_parent_node();
+        if((expectedParent != 0) &&
+           (pMsg->nodeIdOfFI != expectedParent))
+        {
+            return;
+        }
     }
     /* Coordinators are superseded only by a higher node id.  This makes the
      * fixed backup (node2) take over from node1 and prevents an old master's
@@ -4831,6 +4920,8 @@ void nw_resource_grant_init(u8 maxNodeNum)
         s_centralPeriodCounter = 0;
         s_centralDescendantMap = 0;
         memset(s_neighborParent, 0, sizeof(s_neighborParent));
+        memset(s_neighborFiSeen, 0, sizeof(s_neighborFiSeen));
+        memset(s_neighborLastFiPeriod, 0, sizeof(s_neighborLastFiPeriod));
     }
     plLog(INF, "FIDBG central cfg: enabled=%d master=%u backup=%u maxNodes=%u active=%u\r\n",
         (int)NW_RG_CENTRAL_SCHED, (unsigned int)s_centralCoordinatorId,
@@ -4917,9 +5008,12 @@ static void nw_rg_update_neighbor_demand(const frameResourceInfos_t* pMsg)
 
     pInfo = &s_neighborDemandInfo[fromNodeId - 1];
     fromIdx = (u8)(fromNodeId - 1);
+    s_neighborFiSeen[fromIdx] = 1;
+    s_neighborLastFiPeriod[fromIdx] = s_centralPeriodCounter;
     if(s_neighborParent[fromIdx] != pMsg->centralParent)
     {
         s_neighborParent[fromIdx] = pMsg->centralParent;
+        rg_central_rebuild_descendants();
         plLog(INF, "FIDBG central parent: from=%u parent=%u\r\n",
             (unsigned int)fromNodeId, (unsigned int)pMsg->centralParent);
     }
@@ -5469,6 +5563,18 @@ static void nw_resource_grant_central_periodic_update(void)
             (unsigned int)myId);
     }
 #endif
+    if((myId != s_centralCoordinatorId) &&
+       (s_centralDescendantMap != 0))
+    {
+        u8 parent = rg_central_parent_node();
+        if((parent >= 1U) && (parent <= NW_RG_CENTRAL_MAX_NODES) &&
+           s_neighborFiSeen[parent - 1U] &&
+           ((u16)(s_centralPeriodCounter - s_neighborLastFiPeriod[parent - 1U]) >
+            (u16)NW_RG_CENTRAL_PARENT_TIMEOUT_PERIODS))
+        {
+            rg_central_take_coordinator(parent, "parent lost");
+        }
+    }
 
     rg_update_ru_utilization();
     rg_central_apply_pending();

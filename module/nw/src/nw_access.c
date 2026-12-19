@@ -581,7 +581,7 @@ extern void setLogRefTimestamp(u32 clock_master);
 			            }
 						else
 						{
-							 plLog(ERR, "NOT create monitor list", status);
+							 plLog(ERR, "NOT create monitor list\r\n");
 						}
 #endif
 						break;

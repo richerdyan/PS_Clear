@@ -477,4 +477,11 @@ static inline u32 rx_ring_buffer_free_count(rxRingBuffer_t *pRingBuffer)
 {
     return (pRingBuffer->capacity - 1) - rx_ring_buffer_count(pRingBuffer);
 }
+
+/* Queue a small latency-sensitive payload for the SF1 control PDU.  It is
+ * packed only after FI and ARQ feedback, so control-plane traffic keeps
+ * priority; callers fall back to the normal data path when this returns -1. */
+int txMacQueueUrgentData(u8 dstNodeId, u8 rlcMode, u8 sduDataPriority,
+                         u16 length, u8* pSDU, u8 cipherFlag, u8 cipherInfo,
+                         u16 srcSn);
 #endif

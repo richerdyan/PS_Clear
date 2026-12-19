@@ -59,8 +59,28 @@ typedef enum
    NW_FATHER_LOST_UPDATE_ACK,
    NW_MTC_NET_CONGESTIION_IND,
    NW_MTC_ROUTE_NEGO_MSG,
+   NW_URGENT_DATA,
    NW_MSG_MAX
 }nw_sdu_type_t;
+
+/* Small latency-sensitive payload carried in the spare capacity of an SF1
+ * control PDU (packed after FI/ARQ feedback).  The first byte of the control
+ * message is NW_URGENT_DATA; this structure follows it. */
+#define NW_URGENT_DATA_MAX_LEN             (256)
+#pragma pack(1)
+typedef struct
+{
+    u8  srcNodeId;
+    u8  dstNodeId;
+    u8  sduType;        /* RLC_UM_MODE / RLC_AM_MODE for the receiver path */
+    u8  cipherFlag;
+    u8  cipherInfo;
+    u8  priority;
+    u16 srcSn;
+    u16 dataLen;
+    u8  data[0];
+}nwUrgentDataMsg_t;
+#pragma pack()
 
 #pragma pack(1) 
 //to define TX_MAC buffer struct

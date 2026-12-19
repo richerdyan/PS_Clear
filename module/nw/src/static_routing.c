@@ -35,6 +35,9 @@ extern "C" {
     u8 routingTable_entryPtr_put(RoutingTableEntry* entry);
 #define MAXTRIX_SIZE (MAX_NODES_IN_SON^2)
 #define UNASSIGNED_NODE_ID (0)
+#ifndef OFFSETOF
+#define OFFSETOF(type,field)	((u32)(unsigned long)&((type*)0)->field)
+#endif
     u8 current_node_id = 0;
     u16 graph[MAX_NODES_IN_SON][MAX_NODES_IN_SON] ={ 0 };  //refer to 
     static u16 cost[MAX_NODES_IN_SON][MAX_NODES_IN_SON] = { 0 };
@@ -42,10 +45,12 @@ extern "C" {
     static u8 prev2[MAX_NODES_IN_SON][MAX_NODES_IN_SON] = { 0 };
     static u8 path[MAX_NODES_IN_SON][MAX_NODES_IN_SON] = { 0 };
     static RoutingTableEntry rtable[MAX_NODES_IN_SON] = { 0 };
+    /* 0-based matrix index of the node the last dijkstra() ran from.  All
+     * internal routing state (prev/path/rtable.dest/nextHop) is 0-based;
+     * conversion to the 1-based node id happens only in find_nexthop(). */
+    static u8 s_route_srcIdx = 0;
     //floyd algorithm implement
 //#define V MAX_NODES_IN_SON
-
-u8 g_route_type = ROUTE_STATIC;
 
     /// <summary>
     ///   floyid alogrithm implememnts
@@ -95,18 +100,22 @@ u8 g_route_type = ROUTE_STATIC;
 
     int minDistance(u16 dist[], u16 sptset[]) {
         u16 min = _UI16_MAX;
-		u16 min_index = 0xFFFF;
+		int min_index = -1;
 
+        /* strictly less than INF: never select unreachable nodes */
         for (int v = 0; v < V; v++)
-            if (sptset[v] == 0 && dist[v] <= min)
-                min = dist[min_index = v];
+            if (sptset[v] == 0 && dist[v] < min)
+            {
+                min = dist[v];
+                min_index = v;
+            }
 
         return min_index;
     }
 
     /// @brief dijkstra alogrithm implements
     /// @param graph the basic neighbor nodes infomation
-    /// @param src : the current device.
+    /// @param src : the current device (0-based matrix index).
     void dijkstra(u16 graph[V][V], int src) {
         u16 dist[V] = { 0 };
         u16 sptset[V] = { 0 };
@@ -116,11 +125,18 @@ u8 g_route_type = ROUTE_STATIC;
             sptset[i] = 0;
         }
 
+        /* prev[] must not keep stale predecessors from a previous run:
+         * est_route_table() treats prev[m]==UNUSED as "no route". */
+        memset(prev, UNUSED, sizeof(prev));
+        s_route_srcIdx = (u8)src;
+
         dist[src] = 0;
 
         for (int count = 0; count < V - 1; count++) {
             int u = minDistance(dist, sptset);
 
+            if (u < 0)
+                break;   /* every remaining node is unreachable */
             sptset[u] = 1;
 
             for (int v = 0; v < V; v++)
@@ -131,7 +147,7 @@ u8 g_route_type = ROUTE_STATIC;
                 }
         }
         //copy the distance to the cost array.
-        memcpy (cost[src], dist, V);
+        memcpy (cost[src], dist, V * sizeof(u16));
 #if 1
         //printf("Vertex   Distance from Source\n"); //to do 0711
         for (int i = 0; i < V; i++)
@@ -217,15 +233,18 @@ u8 g_route_type = ROUTE_STATIC;
     }
 
     /// <summary>
-    /// get hops in one path.
+    /// get hops in one path (direct neighbor = 1).  Returns 0 when no route.
     /// </summary>
-    /// <param name="node_id"></param>
+    /// <param name="node_id">0-based matrix index of the destination</param>
     /// <returns>hops</returns>
       _NO_INSTRUMENT_   u8 get_path_hop(u8 node_id)
     {
         u8 n = 0;
-        while (UNUSED != path[node_id][n++]);
-        return (n>=2 ? n-1:0);
+        if (prev[node_id] == UNUSED)
+            return 0;
+        while ((n < MAX_NODES_IN_SON) && (path[node_id][n] != UNUSED))
+            n++;
+        return (u8)(n + 1);   /* intermediate nodes + final hop */
     }
 
     /// <summary>
@@ -259,16 +278,16 @@ u8 g_route_type = ROUTE_STATIC;
        ((pstruct*)pentry)->listOfPrecursors = NULL;
     
     /// <summary>
-    /// insert the routes into table 
+    /// insert the routes into table
     /// </summary>
-    /// <param name="dest_node">the destination node to which a path found.</param>
-    /// <param name="next_hop"> the next node that is in the path</param>
-    /// <param name="hop_count">the amounts of nodes in this path</param>
+    /// <param name="dest_node">the destination node to which a path found (0-based)</param>
+    /// <param name="next_hop"> the next node that is in the path (0-based)</param>
+    /// <param name="hop_count">the hop count of this path (direct neighbor = 1)</param>
     void insert_route_entry(u8 dest_node, u8 next_hop, u8 hop_count)
     {
         RoutingTableEntry entry = { 0 };
 
-        ROUTE_INFO_CPY(&entry, dest_node, hop_count==1?dest_node:next_hop, hop_count, RoutingTableEntry);
+        ROUTE_INFO_CPY(&entry, dest_node, next_hop, hop_count, RoutingTableEntry);
         routingTable_entryPtr_put(&entry);
     }
 
@@ -294,46 +313,60 @@ u8 g_route_type = ROUTE_STATIC;
     */
     /// <summary>
     /// to record the intermediate nodes from source to dest.use buffer to implement.
+    /// All indices are 0-based matrix indices.
     /// </summary>
     /// <param name="prenode">the precursor list from current node to source node</param>
-    /// <param name="curr_node">the node from which the next hop comes </param>
+    /// <param name="src_node">0-based index of the node dijkstra ran from </param>
     /// <param name="dest_node">the node to which a route record</param>
-    void record_path(u8 prenode, u8 curr_node, u8 dest_node)
+    /// <returns>number of intermediate nodes (0 for a direct neighbor)</returns>
+    static u8 record_path(u8 prenode, u8 src_node, u8 dest_node)
     {
-        plLog(TRC,"pre %d curr %d dest %d\n", prenode, curr_node, dest_node);
+        plLog(TRC,"pre %d src %d dest %d\n", prenode, src_node, dest_node);
         u8 temp_buffer[MAX_NODES_IN_SON] = { 0 };
         u8 p = 0;
         s8 m, n;
         memset(temp_buffer,UNUSED,sizeof(temp_buffer));
-        
-        while (prenode != curr_node && UNUSED != prenode)
+
+        while (prenode != src_node && UNUSED != prenode && p < MAX_NODES_IN_SON)
         {
             temp_buffer[p++] = prenode;
             prenode = prev[prenode];
             plLog(TRC,"prev 0x%x\n",prenode);
         }
         plLog(TRC,"dest 0x%x\n", dest_node);
-        if (p == 0)
-            return;
-        for(m = p-1,n=0; m >= 0; m--,n++)
+        for(m = (s8)(p-1),n=0; m >= 0; m--,n++)
         {
             path[dest_node][n] = temp_buffer[m];
         }
-        return;
+        /* terminate so get_path_hop() and re-runs never see stale tail nodes */
+        path[dest_node][p] = UNUSED;
+        return p;
     }
-    
+
     /// <summary>
     /// create the router table.
     /// </summary>
     void est_route_table()
     {
+        /* drop entries left over from a previous topology before rebuilding */
         for (u8 m = 0; m < MAX_NODES_IN_SON; m++)
         {
+            memset(&rtable[m], 0, sizeof(RoutingTableEntry));
+            memset(&rtable[m], 0xff, OFFSETOF(RoutingTableEntry, listOfPrecursors));
+        }
+        for (u8 m = 0; m < MAX_NODES_IN_SON; m++)
+        {
+            u8 interCnt;
+            if (m == s_route_srcIdx)
+                continue;
             if (prev[m] == UNUSED)
                 continue;
-            record_path(prev[m], get_own_node_id(), m);
+            interCnt = record_path(prev[m], s_route_srcIdx, m);
             plLog(TRC,"path 0x%x 0x%x 0x%x 0x%x\n", path[m][0], path[m][1], path[m][2], path[m][3]);
-            insert_route_entry(m, path[m][1], get_path_hop(m));
+            /* path[m][0] is the first hop out of the source; a direct
+             * neighbor has no intermediate node, so its next hop is the dest
+             * itself. */
+            insert_route_entry(m, (interCnt == 0) ? m : path[m][0], (u8)(interCnt + 1));
             pos = 0;
         }
     }
@@ -393,7 +426,6 @@ u8 g_route_type = ROUTE_STATIC;
         memset(prev,UNUSED,sizeof(prev));
         memset(path, UNUSED, sizeof(path));
         memset(rtable, 0, sizeof(rtable));
-#define OFFSETOF(type,field)	((u32)&((type*)0)->field)
 
         u32 len = OFFSETOF(RoutingTableEntry,listOfPrecursors);
 
@@ -508,14 +540,7 @@ u8 g_route_type = ROUTE_STATIC;
         	return;
         }
 
-        if(ROUTE_STATIC == g_route_type)
-        {
-            static_route(conn_map, src);
-        }
-        else
-        {
-            mtc_route(conn_map, src);
-        }
+        static_route(conn_map, src);
 
         return;
     }

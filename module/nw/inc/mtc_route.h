@@ -21,14 +21,14 @@ extern "C" {
 
 typedef enum
 {
-    NEGOTIATION_DEFAULT_AVAILABLE,  //Ê×ÌõÂ·ÓÉÄ¬ÈÏ¿ÉÓÃ£¬²»ĞèÒª²ÎÓëĞ­ÉÌ
-    NEGOTIATION_UNINITIATED,        // ´ıÑ¡Â·ÓÉ£¬²»²ÎÓëĞ­ÉÌ
-    NEGOTIATION_IN_PROGRESS,        // Ğ­ÉÌ´¦ÀíÖĞ
-    NEGOTIATION_AVAILABLE,          // Ğ­ÉÌ½á¹û¿ÉÓÃ
-    NEGOTIATION_UNAVAILABLE_LOOP,   // »·Â·Â·ÓÉ£¬Ğ­ÉÌ½á¹û²»¿ÉÓÃ
-    NEGOTIATION_UNAVAILABLE_UNREACHABLE,   // ÁÚ¾Ó½áµãÄ¿µÄ²»¿É´ï£¬Ğ­ÉÌ½á¹û²»¿ÉÓÃ
+    NEGOTIATION_DEFAULT_AVAILABLE,  //é¦–æ¡è·¯ç”±é»˜è®¤å¯ç”¨ï¼Œä¸éœ€è¦å‚ä¸åå•†
+    NEGOTIATION_UNINITIATED,        // å¾…é€‰è·¯ç”±ï¼Œä¸å‚ä¸åå•†
+    NEGOTIATION_IN_PROGRESS,        // åå•†å¤„ç†ä¸­
+    NEGOTIATION_AVAILABLE,          // åå•†ç»“æœå¯ç”¨
+    NEGOTIATION_UNAVAILABLE_LOOP,   // ç¯è·¯è·¯ç”±ï¼Œåå•†ç»“æœä¸å¯ç”¨
+    NEGOTIATION_UNAVAILABLE_UNREACHABLE,   // é‚»å±…ç»“ç‚¹ç›®çš„ä¸å¯è¾¾ï¼Œåå•†ç»“æœä¸å¯ç”¨
     NEGOTIATION_UNAVAILABLE_UNKNOW,
-    NEGOTIATION_RENEW               // ÖØĞ­ÉÌ
+    NEGOTIATION_RENEW               // é‡åå•†
 } NegotiationStatus;
 
 typedef struct
@@ -47,7 +47,7 @@ typedef struct
     int prev_path;
     int next_hop;
     u32 visited;
-    int congested_nodes; // ĞÂÔö£º¾­¹ıµÄÓµÈû½áµãÊı
+    int congested_nodes; // æ–°å¢ï¼šç»è¿‡çš„æ‹¥å¡ç»“ç‚¹æ•°
 } HeapNode;
 
 typedef struct
@@ -58,13 +58,13 @@ typedef struct
     int prev_path;
     int next_hop;
     u32 visited;
-    u8  path[MAX_PATH_LEN];  // ĞÂÔö£ºÍêÕûÂ·¾¶´æ´¢
-    int path_len;                // Â·¾¶³¤¶È
-    int congested_nodes;         // ĞÂÔö£º¾­¹ıµÄÓµÈû½áµãÊı
-    int congested_node_list[MAX_VERTICES]; // ĞÂÔö£º¼ÇÂ¼ÓµÈû½áµã±àºÅ
-    int congested_list_len;      // ĞÂÔö£ºÓµÈû½áµãÁĞ±í³¤¶È
-    u32 pathBitMap;          // Â·ÓÉÓ³Éä³ÉbitÎ»
-    u32 negotiation_status; // ĞÂÔö£ºÂ·ÓÉĞ­ÉÌ×´Ì¬×Ö¶Î
+    u8  path[MAX_PATH_LEN];  // æ–°å¢ï¼šå®Œæ•´è·¯å¾„å­˜å‚¨
+    int path_len;                // è·¯å¾„é•¿åº¦
+    int congested_nodes;         // æ–°å¢ï¼šç»è¿‡çš„æ‹¥å¡ç»“ç‚¹æ•°
+    int congested_node_list[MAX_VERTICES]; // æ–°å¢ï¼šè®°å½•æ‹¥å¡ç»“ç‚¹ç¼–å·
+    int congested_list_len;      // æ–°å¢ï¼šæ‹¥å¡ç»“ç‚¹åˆ—è¡¨é•¿åº¦
+    u32 pathBitMap;          // è·¯ç”±æ˜ å°„æˆbitä½
+    u32 negotiation_status; // æ–°å¢ï¼šè·¯ç”±åå•†çŠ¶æ€å­—æ®µ
 } RouteEntry;
 
 typedef struct
@@ -81,10 +81,10 @@ typedef struct
     u8  dst_node_id;
     u8  hops;
     u8  next_hop;
-    u8  path_len;                // Â·¾¶³¤¶È
-    u8  path[MAX_PATH_LEN];      // ĞÂÔö£ºÍêÕûÂ·¾¶´æ´¢
-    u32 pathBitMap;              // Â·ÓÉÂ·¾¶Ó³Éä³ÉbitÎ»
-    u32 negotiation_status;      // ĞÂÔö£ºÂ·ÓÉĞ­ÉÌ×´Ì¬×Ö¶Î
+    u8  path_len;                // è·¯å¾„é•¿åº¦
+    u8  path[MAX_PATH_LEN];      // æ–°å¢ï¼šå®Œæ•´è·¯å¾„å­˜å‚¨
+    u32 pathBitMap;              // è·¯ç”±è·¯å¾„æ˜ å°„æˆbitä½
+    u32 negotiation_status;      // æ–°å¢ï¼šè·¯ç”±åå•†çŠ¶æ€å­—æ®µ
 }mtcRouteEntry;
 
 typedef struct
@@ -121,4 +121,3 @@ extern  void insert_route_entry(u8 dest_node, u8 next_hop, u8 hop_count);
 }
 #endif
 #endif
-

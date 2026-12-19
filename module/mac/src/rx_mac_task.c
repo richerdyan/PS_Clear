@@ -20,6 +20,7 @@
 #include   "sysmem.h"
 #include   "nw_access.h"
 #include   "mac_rlc_common.h"
+#include   "tx_mac_data_task.h"
 #include   "cipher.h"
 #include   "cipher_key.h"
 
@@ -608,7 +609,38 @@ int dmac_networkSduProc_linkMem(u8 srcID,u8 destID,tData_Unit *pstSduDataUnit,u3
 * Description:  
 ***************************************************************************************/
 int dmac_networkSduProc_lineMem(u8 srcID,u8 destID,u8 *pSduData,u32 length, u8 frameIdx)
-{    
+{
+    if((pSduData != TX_NULL) && (pSduData[0] == (u8)NW_URGENT_DATA) &&
+       (length >= (u32)(1U + sizeof(nwUrgentDataMsg_t))))
+    {
+        nwUrgentDataMsg_t* pUrgent = (nwUrgentDataMsg_t*)(pSduData + 1);
+        if((pUrgent->dstNodeId == get_own_node_id()) &&
+           (pUrgent->dataLen <= (u16)(length - 1U - sizeof(nwUrgentDataMsg_t))))
+        {
+            u8* pCopy = rxMacMemoryAlloc(pUrgent->dataLen, __func__, __LINE__);
+            if(pCopy != TX_NULL)
+            {
+                plLog(INF, "FIDBG urgent ctrl: rx src=%u len=%u sdu=%u cipher=%u\r\n",
+                      (unsigned int)pUrgent->srcNodeId, (unsigned int)pUrgent->dataLen,
+                      (unsigned int)pUrgent->sduType, (unsigned int)pUrgent->cipherFlag);
+                memcpy(pCopy, pUrgent->data, pUrgent->dataLen);
+                if(pUrgent->cipherFlag != 0)
+                {
+                    addNewSduDataToDecrySduPendingList(pCopy, pUrgent->dataLen,
+                        pUrgent->srcNodeId, pUrgent->sduType, pUrgent->priority,
+                        pUrgent->srcSn, pUrgent->cipherInfo);
+                }
+                else
+                {
+                    rx_send_sdu_to_app(pCopy, pUrgent->dataLen, pUrgent->srcNodeId,
+                                       pUrgent->sduType, pUrgent->srcSn);
+                }
+            }
+        }
+        return 0;
+    }
+
+    
     u8 *pdataBuffer = NULL;
     nwSduIndMsg_t *pstDmacOtNwMsg = NULL;
     int rslt = 0;

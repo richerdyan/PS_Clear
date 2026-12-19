@@ -258,15 +258,15 @@ static void mftdmaClearSlot(u8 resourceIdx)
        (pSlot->state == MFTDMA_SLOT_TX_CONFIRMED)){
         pLink = &mftdmaBandInfos.bandInfosOfLink[pSlot->dstNodeId - 1];
         if(pSlot->state == MFTDMA_SLOT_TX_PROPOSED){
-            if((pLink->resourceOfWaitUsedMap & (1UL << resourceIdx)) != 0){
-                pLink->resourceOfWaitUsedMap &= ~(1UL << resourceIdx);
+            if((pLink->resourceOfWaitUsedMap & (1ULL << resourceIdx)) != 0){
+                pLink->resourceOfWaitUsedMap &= ~(1ULL << resourceIdx);
                 if(pLink->waitingForGrantResourceUnitNum > 0){
                     pLink->waitingForGrantResourceUnitNum--;
                 }
             }
         }else{
-            if((pLink->resourceOfUsedMap & (1UL << resourceIdx)) != 0){
-                pLink->resourceOfUsedMap &= ~(1UL << resourceIdx);
+            if((pLink->resourceOfUsedMap & (1ULL << resourceIdx)) != 0){
+                pLink->resourceOfUsedMap &= ~(1ULL << resourceIdx);
                 if(pLink->grantedResourceUnitNum > 0){
                     pLink->grantedResourceUnitNum--;
                 }
@@ -308,7 +308,7 @@ static void mftdmaUpdateDemand(void)
 
     for(i = 0; i < MAX_NODE_NUM; i++){
         bandDemandInfos_t *pDemand;
-        u32 byteNumOf2Sf;
+        u32 byteNumOf1Sf;
         u32 ruCnt;
 
         if((mftdmaBandInfos.ptpLinkValidMap & (1UL << i)) == 0){
@@ -316,11 +316,11 @@ static void mftdmaUpdateDemand(void)
         }
 
         pDemand = &pLocalNodeInfo->dataSfDemand[i];
-        byteNumOf2Sf = nw_sf_get_byte_num_of_2sfs(6);
-        if(byteNumOf2Sf == 0){
-            byteNumOf2Sf = 1;
+        byteNumOf1Sf = nw_sf_get_byte_num_of_1sf(6);
+        if(byteNumOf1Sf == 0){
+            byteNumOf1Sf = 1;
         }
-        ruCnt = (pDemand->tatalDemandDataByteNum + byteNumOf2Sf - 1) / byteNumOf2Sf;
+        ruCnt = (pDemand->tatalDemandDataByteNum + byteNumOf1Sf - 1) / byteNumOf1Sf;
         pDemand->totalDemandDataSfNum = (ruCnt > 255) ? 255 : (u8)ruCnt;
         pDemand->grantedDataSfNum = mftdmaBandInfos.bandInfosOfLink[i].grantedResourceUnitNum;
         pDemand->waitingForGrantDataSfNum = mftdmaBandInfos.bandInfosOfLink[i].waitingForGrantResourceUnitNum;
@@ -353,7 +353,7 @@ static u8 mftdmaProposeTxSlots(u8 dstNodeId, u8 number)
                 pSlot->srcNodeId = myNodeId;
                 pSlot->dstNodeId = dstNodeId;
                 pSlot->age = 0;
-                pLink->resourceOfWaitUsedMap |= (1UL << resourceIdx);
+                pLink->resourceOfWaitUsedMap |= (1ULL << resourceIdx);
                 pLink->waitingForGrantResourceUnitNum++;
                 proposed++;
             }
@@ -576,13 +576,13 @@ static void mftdmaAcceptRxSelection(u8 resourceIdx, u8 dstNodeId)
         return;
     }
 
-    if((pLink->resourceOfWaitUsedMap & (1UL << resourceIdx)) != 0){
-        pLink->resourceOfWaitUsedMap &= ~(1UL << resourceIdx);
+    if((pLink->resourceOfWaitUsedMap & (1ULL << resourceIdx)) != 0){
+        pLink->resourceOfWaitUsedMap &= ~(1ULL << resourceIdx);
         if(pLink->waitingForGrantResourceUnitNum > 0){
             pLink->waitingForGrantResourceUnitNum--;
         }
     }
-    pLink->resourceOfUsedMap |= (1UL << resourceIdx);
+    pLink->resourceOfUsedMap |= (1ULL << resourceIdx);
     pLink->grantedResourceUnitNum++;
 
     pSlot->state = MFTDMA_SLOT_TX_CONFIRMED;

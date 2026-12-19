@@ -375,6 +375,13 @@ u32 nw_sf_get_byte_num_of_2sfs(u8 mcs)
     return byteNumOf2Sfs[0][mcs];
 }
 
+/* Bytes carried by one 1-subframe resource unit.  The data SF uses the
+ * single-SF structure, so this is the same TBS source as L1C. */
+u32 nw_sf_get_byte_num_of_1sf(u8 mcs)
+{
+    return nw_sf_get_ctrl_tb_bytes(mcs);
+}
+
 /* TBS of a single SF1 control subframe (the FI / ARQ feedback carrier).
  * Same source as L1C: getMaxTbsize() with the single-subframe structure of the
  * current gap configuration.  Used to decide whether the FI cell still has
@@ -3957,14 +3964,14 @@ void nw_data_demand_req_hdl(TX_NW_DATA_BYTE_DEMAND_MSG_S * msgbody)
 #ifdef DYNAMIC_SF_ALLOC
             {
                 u8 mcs = nw_rg_link_alloc_mcs((u8)nodeId);
-                u32 byteNumOf2Sf = nw_sf_get_byte_num_of_2sfs(mcs);
+                u32 byteNumOf1Sf = nw_sf_get_byte_num_of_1sf(mcs);
                 u32 ruCnt;
-                if (byteNumOf2Sf == 0)
+                if (byteNumOf1Sf == 0)
                 {
-                    byteNumOf2Sf = 1;
+                    byteNumOf1Sf = 1;
                 }
                 demandPtr->dstNodeId = nodeId;
-                ruCnt = (demandPtr->tatalDemandDataByteNum + byteNumOf2Sf - 1) / byteNumOf2Sf;
+                ruCnt = (demandPtr->tatalDemandDataByteNum + byteNumOf1Sf - 1) / byteNumOf1Sf;
                 demandPtr->totalDemandDataSfNum = (ruCnt > 255) ? 255 : (u8)ruCnt;
             }
 #endif
@@ -5666,6 +5673,29 @@ static u8 nw_join_confirm_ctrl_pending(void)
     return (buff != TX_NULL) && (buff->valid != 0);
 }
 
+/* Some nodes (notably a slave whose control grid was initialized while
+ * max_node_cnt was still 32) can end up with no SF_TX_CTRL_DATA cell in the
+ * current 8-frame window even though FI continues to be queued.  When the
+ * normal FI scheduler has not armed any cell, allow an own SF1 cell carrying
+ * no data to fall back to control TX so the FI/claim path is not lost. */
+static BOOL nw_own_fi_armed_current_period(void)
+{
+    localNodeInfos_t *p = get_local_node_infos();
+    sf_schdl_t (*sfSchdlPtr)[10] = &(p->sfAssignMap[0]);
+    u8 curRf = p->radioFrame;
+    u8 k;
+
+    for(k = 0; k < 8; k++)
+    {
+        u8 rf = (u8)((curRf + k) % 32U);
+        if(sfSchdlPtr[rf][NW_MESH_SF0_NUM].action == SF_TX_CTRL_DATA)
+        {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 void nw_get_sf_schdl_infos(u8 sfIdx,u8 rfIdx,sf_schdl_t* sf_schdl)
 {
     topo_t *topoPtr = get_topology();
@@ -5748,7 +5778,24 @@ void nw_get_sf_schdl_infos(u8 sfIdx,u8 rfIdx,sf_schdl_t* sf_schdl)
 	   }
 
 	    /*! Though the sf is allocated to self, no data needs to tx. */
-	    if ((sfSchdlPtr[rfIdx][sfIdx].action == SF_TX_DATA) && (sfSchdlPtr[rfIdx][sfIdx].nodeId == 0xff))
+	    if ((sfIdx == NW_MESH_SF0_NUM) &&
+	        (sfSchdlPtr[rfIdx][sfIdx].action == SF_TX_DATA) &&
+	        (sfSchdlPtr[rfIdx][sfIdx].nodeId == 0xff) &&
+	        (get_local_node_infos()->ctrlDataTxByte > 0) &&
+	        (!nw_own_fi_armed_current_period()))
+	    {
+	        /* Recovery path for nodes whose FI cell was not armed by the
+	           dynamic scheduler: do not drop FI/claim control data. */
+	        ptr->action = SF_TX_CTRL_DATA;
+	        ptr->nodeId = 0xff;
+	        ptr->ctrlKind = 1;
+	        sfSchdlPtr[rfIdx][sfIdx].action = SF_TX_CTRL_DATA;
+	        sfSchdlPtr[rfIdx][sfIdx].ctrlKind = 1;
+	        plLog(INF, "FIDBG fi fallback: rf=%u sf=%u ctrlBytes=%u\r\n",
+	            (unsigned int)rfIdx, (unsigned int)sfIdx,
+	            (unsigned int)get_local_node_infos()->ctrlDataTxByte);
+	    }
+	    else if ((sfSchdlPtr[rfIdx][sfIdx].action == SF_TX_DATA) && (sfSchdlPtr[rfIdx][sfIdx].nodeId == 0xff))
 	    {
 	        ptr->action = SF_AGC_DMRS_TX;  //no action
 	        ptr->nodeId = INVALID_NODE_ID;  //clear
@@ -6890,6 +6937,12 @@ void nw_data_tx_finish_hdl(TX_NW_DATA_BYTE_TX_FINISH_MSG_S* msgBody)
         }
         /*! update data demand infos when L1C has called txmac to tx. */
         demandPtr[nodeId - 1].has_txed_sf_cnt += 1;    //update all allocation tx sf that has been schedule in super frame
+        if(demandPtr[nodeId - 1].ruUsedInPeriod < 0xFFFFU)
+        {
+            demandPtr[nodeId - 1].ruUsedInPeriod++;
+        }
+        demandPtr[nodeId - 1].ruUsedBytesInPeriod += usedByte;
+        nw_resource_grant_mark_ru_used(nodeId, rfIdx, sfIdx);
         if (demandPtr[nodeId - 1].tatalDemandDataByteNum > usedByte)  //update data byte number)
         {
             demandPtr[nodeId - 1].tatalDemandDataByteNum -= usedByte;  //update data byte number

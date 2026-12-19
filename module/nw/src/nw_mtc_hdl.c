@@ -571,4 +571,3 @@ void nw_mtc_rx_route_nego_msg(void *sduptr)
 
 
 
-

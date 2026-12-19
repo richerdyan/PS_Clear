@@ -51,9 +51,21 @@ typedef struct
     u16  amWinUsed;                                 ///< AM TX window occupancy reported by MAC (SDUs)
     u8   amActive;                                  ///< 1: this link has AM traffic and needs ARQ feedback opportunities
     u8   fbHoldCnt;                                 ///< keep the feedback opportunity alive for this many periods
+    u8   amGuardCnt;                                ///< keep this link out of fast-lane surplus reclaim while ARQ/AM is recent
+    u16  demandAge;                                 ///< allocation periods this link has continuously had pending data demand
     u8   fbRuNeed;                                  ///< feedback-only RUs needed this period after control cells
     u8   fbCurFix;                                  ///< additional RUs the current placement still needs for the feedback target
     u8   peerFbRuNeed;                              ///< extra feedback RUs the peer (our AM receiver) needs; protects its TX grid
+    u64  fbRuMask;                                  ///< RUs currently carrying this link's ARQ feedback; excluded from fair release
+    u16  ruUsedInPeriod;                             ///< data RU transmissions observed in the last FI period
+    u32  ruUsedBytesInPeriod;                        ///< data bytes carried by those transmissions
+    u64  ruUsedMaskInPeriod;                         ///< bit i: data RU i was actually transmitted this period
+    u64  ruGrantedMaskSnapshot;                      ///< confirmed grant mask at period start
+    u64  ruIdleMaskLast;                             ///< previous period's granted-but-unused RU mask
+    u8   ruGrantedSnapshot;                          ///< confirmed grants at the start of the measured period
+    u8   ruUtilLast;                                 ///< previous period used/granted, percent (0..100)
+    u8   ruUtilAvg;                                  ///< EWMA of RU utilization, percent (0..100)
+    u8   ruUtilValid;                                ///< 1: ruUtilAvg has at least one sample
     u8   reservedDemand[1];
 #endif
 }bandDemandInfos_t; 

@@ -26,12 +26,6 @@ typedef u16(*evalfunentry)(topo_matrix_ele_t val);
 typedef void* Evhandle;
 typedef void sFifo;
 
-typedef enum
-{
-    ROUTE_STATIC,
-    ROUTE_MTC
-}route_type;
-
 typedef enum Route_Status_Type
 {
     ACTIVE = 0,       // Entry is active
@@ -64,6 +58,13 @@ typedef struct
 /// <returns> 0: not found next hop id
 ///           others: found next hop id</returns>
 u8 find_nexthop(u8 dest);
+
+/// <summary>
+///  to find an rout entry for a dest
+/// </summary>
+/// <param name="dest">0-based matrix index of the destination</param>
+/// <returns> RoutingTable entry address otherwise NULL</returns>
+RoutingTableEntry* find_route_entry(u8 dest);
 
 //routing process initial.
 u8 rout_process_init(void);
@@ -105,8 +106,6 @@ void dijkstra(u16 graph[V][V], int src);
 void test_router_table_memcpy(RoutingTableEntry *pDst);
 
 void static_route(u32 graph[], u8 src);
-
-void mtc_route(u32 graph[], u8 src);
 
 void estab_router(u32 conn_map[], u8 src);
 

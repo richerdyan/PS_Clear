@@ -21,7 +21,6 @@
 #include   "nw_sf_scheduler.h"
 #include   "nw_resource_grant.h"
 #include   "nw_father.h"
-#include   "nw_mtc.h"
 #include   "nw_nvm_struc.h"
 #include   "os_porting.h"
 #include   "nw_access.h"
@@ -296,10 +295,7 @@ void nwTaskEntry(ul32 taskInPara)
                 case TX_NW_DATA_BYTE_TX_FINISH:
                     nw_data_tx_finish_hdl((TX_NW_DATA_BYTE_TX_FINISH_MSG_S*)msg.msgBody);
                     break;
-                case TX_NW_MTC_NODE_CONGESTIION_IND:
-                    nw_mtc_rx_node_congestion_ind((void *)msg.msgBody);
-                    break;
-                        
+
                 /*! ***************************  Msg: RxMac->NW *************************** */
                 case RX_NW_BEACON_RX_IND :
                     
@@ -332,14 +328,6 @@ void nwTaskEntry(ul32 taskInPara)
 
                 case RX_NW_FATHER_LOST_UPDATE_ACK_IND:
                     father_lost_update_ack_msg_hdl((nwSduIndMsg_t*)msg.msgBody);
-                    break;
-                
-                case RX_NW_MTC_NET_CONGESTIION_IND:
-                    nw_mtc_rx_net_congestion_ind((nwSduIndMsg_t*)msg.msgBody);
-                    break;
-                
-                case RX_NW_MTC_ROUTE_NEGO_MSG:
-                    nw_mtc_rx_route_nego_msg((nwSduIndMsg_t*)msg.msgBody);
                     break;
 
 #ifdef DYNAMIC_SF_ALLOC
@@ -442,7 +430,11 @@ void nwTaskEntry(ul32 taskInPara)
                         intf_dec_feedback_handle((L1C_NW_INTERFERENCE_DECISION_FEEDBACK_MSG_S*)msg.msgBody);
                         
 						#if !defined(DYN_SF_SCHDL) && defined(STATIC_SF_ALLOC)
+			            #ifdef DYNAMIC_SF_ALLOC
+			            nw_resource_grant_init(max_node_cnt);
+			            #else
 			            nw_sf_schdl_table_calc(max_node_cnt);
+			            #endif
 						#endif
 
                         u8 id = get_own_node_id();

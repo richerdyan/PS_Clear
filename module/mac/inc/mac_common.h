@@ -118,9 +118,9 @@
 #define AM_INIT_SN_MSK (0x3FF)    // 10-bit SN for init-src to init-dest
 #define AM_SEND_SN_MSK (0x3FF)    // 10-bit SN for host-src to next-hop
 #ifdef PC_TEST
-#define TX_AM_ARQ_MAX_WIN_LEN (64)  // TX ARQ maximum windows length
+#define TX_AM_ARQ_MAX_WIN_LEN (128)  // TX ARQ maximum windows length
 #else
-#define TX_AM_ARQ_MAX_WIN_LEN (64)  // TX ARQ maximum windows length
+#define TX_AM_ARQ_MAX_WIN_LEN (128)  // TX ARQ maximum windows length
 #endif
 #define TX_NW_DATA_DEMAND_INCREASED_SDU_NUM (10) // define how many increased SDU number will trigger TX_NW_DATA_DEMAND_MSG
 #define TX_NW_DATA_DEMAND_INCREASED_BYTE_NUM (100) // define how many increased bytes will trigger TX_NW_DATA_DEMAND_MSG

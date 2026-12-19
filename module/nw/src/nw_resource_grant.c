@@ -37,7 +37,14 @@ extern "C" {
 #define MAX_SF0_NUM                        (2)   
 #define MAX_CONTROLFRAME_NUM               (6)
 #define ALLOCATION_FRAME_PERIOD            (8)
-#define NUMBER_SUBFRAME_PER_RESOURCEUNIT   (2)  
+/* moved to nw_resource_grant.h */
+/* Worst-case ARQ feedback SDU in one FI control cell for the current
+ * TX AM window: 6 B fixed + 8 x u16 bitmap words (128-SDU window),
+ * plus the MAC SDU subheader and alignment margin. */
+#define NW_RG_ARQ_FB_MAX_BYTES   (ARQ_FEEDBACK_SDU_INFO_FIX_PART_LEN + \
+                                  (((TX_AM_ARQ_MAX_WIN_LEN + 15U) / 16U) * 2U))
+#define NW_RG_ARQ_FB_ALLOWANCE   (NW_RG_ARQ_FB_MAX_BYTES + MAC_HEADER_SDU_OVERHEAD_LEN + 4U)
+
 
 /* hysteresis to suppress demand jitter: only change allocation when demand
  * differs from current allocation by more than this margin, and limit the
@@ -110,6 +117,218 @@ u8 resourceUnitNum;     //number of resource unit based on special frame configr
 resourceUnitMapTable_t resourceUnitMapTable;    //translation table between resource unit number and frame/subframe number
 
 static resourceUnitStatus_t resourceLinkReports[MAX_NODE_NUM][MAX_RESOURCE_UNIT_NUM];
+static nwNeighborDemandInfo_t s_neighborDemandInfo[MAX_NODE_NUM];
+static u16 s_fiDemandSeq = 0;
+/* FI-level minimal release/claim handshake state, indexed by peer node - 1.
+ * The FI message carries a bounded table of active peers; local state can
+ * still remember per-neighbour TTLs independently. */
+static u64 s_localOfferMask[MAX_NODE_NUM];
+static u16 s_localOfferSeq[MAX_NODE_NUM];
+static u8  s_localOfferAge[MAX_NODE_NUM];
+static u64 s_peerOfferMask[MAX_NODE_NUM];
+static u16 s_peerOfferSeq[MAX_NODE_NUM];
+/* RUs offered by a neighbour to some other node: reserve them locally so a
+ * non-target neighbour cannot consume the offered set before the target
+ * claims it. */
+static u64 s_remoteOfferReserve[MAX_NODE_NUM];
+static u64 s_localCommitMask[MAX_NODE_NUM];
+static u16 s_localCommitSeq[MAX_NODE_NUM];
+static u8  s_localCommitAge[MAX_NODE_NUM];
+
+#if NW_RG_CENTRAL_SCHED
+static u64 s_centralApplied[NW_RG_CENTRAL_MAX_NODES][NW_RG_CENTRAL_MAX_NODES];
+static u64 s_centralPending[NW_RG_CENTRAL_MAX_NODES][NW_RG_CENTRAL_MAX_NODES];
+static u16 s_centralAppliedEpoch;
+static u16 s_centralPendingEpoch;
+static u16 s_centralEpochSeq;
+static u8  s_centralPendingValid;
+static u8  s_centralAppliedValid;
+static u8  s_centralPendingHold;
+static u8  s_centralCooldown;
+static u16 s_centralLoggedEpoch;
+static u8  s_centralCoordinatorId;
+static u8  s_centralMasterSeen;
+static u16 s_centralMasterLastRxPeriod;
+static u16 s_centralPeriodCounter;
+static u8  s_neighborParent[MAX_NODE_NUM];
+static u32 s_centralDescendantMap;
+
+extern u8 find_nexthop(u8 dest);
+
+static BOOL rg_central_active(void)
+{
+    u8 myId = get_own_node_id();
+    return (myId != 0) &&
+           (myId <= NW_RG_CENTRAL_MAX_NODES) &&
+           (max_node_cnt <= NW_RG_CENTRAL_MAX_NODES);
+}
+
+static u8 rg_central_parent_node(void)
+{
+    u8 myId = get_own_node_id();
+    u8 parent;
+
+    if(myId == s_centralCoordinatorId)
+    {
+        return 0;
+    }
+    parent = find_nexthop(s_centralCoordinatorId);
+    if((parent == 0) || (parent == myId) ||
+       (parent > NW_RG_CENTRAL_MAX_NODES))
+    {
+        parent = get_local_node_infos()->fatherNodeId;
+    }
+    if((parent == 0) || (parent == myId) ||
+       (parent > NW_RG_CENTRAL_MAX_NODES))
+    {
+        parent = 0;
+    }
+    return parent;
+}
+
+static u8 rg_central_link_id(u8 src, u8 dst)
+{
+    return (u8)(((src - 1U) * NW_RG_CENTRAL_MAX_NODES) + (dst - 1U));
+}
+
+static void rg_central_link_decode(u8 linkId, u8 *pSrc, u8 *pDst)
+{
+    *pSrc = (u8)((linkId / NW_RG_CENTRAL_MAX_NODES) + 1U);
+    *pDst = (u8)((linkId % NW_RG_CENTRAL_MAX_NODES) + 1U);
+}
+
+static u8 rg_central_fb_pack(u8 ownFb, u8 peerFb)
+{
+    if(ownFb > 15U)
+    {
+        ownFb = 15U;
+    }
+    if(peerFb > 15U)
+    {
+        peerFb = 15U;
+    }
+    return (u8)((ownFb & 0x0FU) | ((peerFb & 0x0FU) << 4));
+}
+
+static u8 rg_central_pack_grant(frameResourceInfos_t *pFi,
+                                const u64 pMasks[NW_RG_CENTRAL_MAX_NODES][NW_RG_CENTRAL_MAX_NODES],
+                                u8 useFilter, u32 filterMap)
+{
+    u8 tx;
+    u8 dst;
+    u8 count = 0;
+
+    memset(pFi->centralGrantLinkId, 0, sizeof(pFi->centralGrantLinkId));
+    memset(pFi->centralGrantLinkMask, 0, sizeof(pFi->centralGrantLinkMask));
+    for(tx = 0; tx < NW_RG_CENTRAL_MAX_NODES; tx++)
+    {
+        if(useFilter && ((filterMap & (1UL << tx)) == 0))
+        {
+            continue;
+        }
+        for(dst = 0; dst < NW_RG_CENTRAL_MAX_NODES; dst++)
+        {
+            if((tx == dst) || (pMasks[tx][dst] == 0))
+            {
+                continue;
+            }
+            if(count >= NW_RG_CENTRAL_MAX_LINKS)
+            {
+                break;
+            }
+            pFi->centralGrantLinkId[count] =
+                rg_central_link_id((u8)(tx + 1U), (u8)(dst + 1U));
+            pFi->centralGrantLinkMask[count] = pMasks[tx][dst];
+            count++;
+        }
+    }
+    pFi->centralGrantLinkCount = count;
+    return count;
+}
+
+static void rg_central_unpack_grant(const frameResourceInfos_t *pMsg,
+                                    u64 pMasks[NW_RG_CENTRAL_MAX_NODES][NW_RG_CENTRAL_MAX_NODES])
+{
+    u8 i;
+    u8 count = pMsg->centralGrantLinkCount;
+
+    memset(pMasks, 0,
+           sizeof(u64) * NW_RG_CENTRAL_MAX_NODES * NW_RG_CENTRAL_MAX_NODES);
+    if(count > NW_RG_CENTRAL_MAX_LINKS)
+    {
+        count = NW_RG_CENTRAL_MAX_LINKS;
+    }
+    for(i = 0; i < count; i++)
+    {
+        u8 src;
+        u8 dst;
+        rg_central_link_decode(pMsg->centralGrantLinkId[i], &src, &dst);
+        if((src == 0) || (src > NW_RG_CENTRAL_MAX_NODES) ||
+           (dst == 0) || (dst > NW_RG_CENTRAL_MAX_NODES) ||
+           (src == dst))
+        {
+            continue;
+        }
+        pMasks[src - 1U][dst - 1U] = pMsg->centralGrantLinkMask[i];
+    }
+}
+
+static void rg_central_apply_pending(void);
+static void rg_central_compute_pending(void);
+static void rg_central_rx_grant(const frameResourceInfos_t* pMsg);
+static void nw_resource_grant_central_periodic_update(void);
+#endif
+
+static u64 rg_local_offer_all_mask(void)
+{
+    u64 mask = 0;
+    u8 i;
+    for(i = 0; i < MAX_NODE_NUM; i++)
+    {
+        mask |= s_localOfferMask[i];
+    }
+    return mask;
+}
+
+static u64 rg_peer_offer_all_mask(void)
+{
+    u64 mask = 0;
+    u8 i;
+    for(i = 0; i < MAX_NODE_NUM; i++)
+    {
+        mask |= s_peerOfferMask[i];
+    }
+    return mask;
+}
+
+static u64 rg_remote_offer_all_mask(void)
+{
+    u64 mask = 0;
+    u8 i;
+    for(i = 0; i < MAX_NODE_NUM; i++)
+    {
+        mask |= s_remoteOfferReserve[i];
+    }
+    return mask;
+}
+
+/* Nodes we have actually heard FI from are directly visible even if the
+ * beacon-derived one-hop list has not caught up yet.  The two-hop bitmap in a
+ * full mesh also echoes those direct neighbours, so it must not block their
+ * allocations. */
+static u32 rg_direct_known_map(void)
+{
+    u32 map = get_neighbour_list()->nListFor1HopMap;
+    u8 i;
+    for(i = 0; i < MAX_NODE_NUM; i++)
+    {
+        if(s_neighborDemandInfo[i].valid)
+        {
+            map |= (1UL << i);
+        }
+    }
+    return map;
+}
 
 static BOOL isExposedResourceReusable(u8 resourceIdx, u8 dstNodeId);
 static u8 getLocalTxDstNode(u8 resourceIdx);
@@ -121,6 +340,11 @@ static u8 rg_alloc_for_feedback = 0;
 /* Set for this 80 ms period if any local link is an AM sender, i.e. it needs
  * the peer to transmit ARQ feedback at the configured target. */
 static u8 rg_peer_fb_reserve_active = 0;
+/* Exact RU mask reserved for the peer's extra feedback opportunities.  With
+ * max_node_cnt=2 the peer's 10 ms grid midpoints are exactly this node's own
+ * 20 ms SF1 grid positions, so we can reserve 4 RUs instead of the fallback
+ * 8-position stride mask.  Zero means use the stride fallback. */
+static u64 rg_peer_fb_exact_mask = 0;
 #endif
 
 /**
@@ -247,8 +471,8 @@ void generate_resourceUnitMapTable(u8 sf0Num, u8 controlSubFrameNum)
   {
     int i,j;
     u32 ptpLinkValidMap;
-    u32 resourceOfUsedMap;
-    u32 resourceOfWaitUsedMap;
+    u64 resourceOfUsedMap;
+    u64 resourceOfWaitUsedMap;
     u8  resourceCnt;
     u8  preResourceCnt;  
     u8  myNodeId = get_own_node_id();
@@ -278,7 +502,7 @@ void generate_resourceUnitMapTable(u8 sf0Num, u8 controlSubFrameNum)
             preResourceCnt = 0;
             for(j = 0; j < resourceUnitNum; j++){
                 //judge whether resource unit has been allocated to local node
-                if((resourceOfUsedMap & (1UL << j)) != 0) {
+                if((resourceOfUsedMap & (1ULL << j)) != 0) {
                     resourceCnt += 1;
 
                     //update FI
@@ -296,7 +520,7 @@ void generate_resourceUnitMapTable(u8 sf0Num, u8 controlSubFrameNum)
                 }
 
                 //judge whether resource unit has been pre-allocated to local node
-                if((resourceOfWaitUsedMap & (1UL << j)) != 0) {
+                if((resourceOfWaitUsedMap & (1ULL << j)) != 0) {
                     preResourceCnt += 1;
 
                     //update FI
@@ -383,7 +607,7 @@ static u8 getLocalTxDstNode(u8 resourceIdx)
 
     for(i = 0; i < MAX_NODE_NUM; i++){
         bandInfosOfLink_t *pLink = &bandInfosOfLocalNode.bandInfosOfLink[i];
-        if(((pLink->resourceOfUsedMap | pLink->resourceOfWaitUsedMap) & (1UL << resourceIdx)) != 0){
+        if(((pLink->resourceOfUsedMap | pLink->resourceOfWaitUsedMap) & (1ULL << resourceIdx)) != 0){
             return pLink->dstNodeId;
         }
     }
@@ -482,7 +706,7 @@ static BOOL isExposedResourceReusable(u8 resourceIdx, u8 dstNodeId)
  * What matters for AM throughput is the MAXIMUM gap, not the average: the
  * TX window (64 SDU) keeps filling during the longest hole.
  */
-static u32 rg_link_ru_mask(u8 dstNodeId)
+static u64 rg_link_ru_mask(u8 dstNodeId)
 {
     bandInfosOfLink_t *pLink;
 
@@ -509,7 +733,7 @@ static BOOL rg_ctrl_cell_has_arq_room(u8 ctrlKind)
         ctrlTbs = nw_sf_get_byte_num_of_2sfs(6) / 2U;
     }
     /* FI payload + ctrl/MAC headers + ARQ feedback SDU + subheader */
-    need = (u32)sizeof(frameResourceInfos_t) + 16U + 24U;
+    need = (u32)sizeof(frameResourceInfos_t) + 16U + NW_RG_ARQ_FB_ALLOWANCE;
     return (ctrlTbs >= need);
 }
 
@@ -524,11 +748,11 @@ static BOOL rg_is_own_ctrl_candidate(sf_schdl_t *p)
     return FALSE;
 }
 
-static u32 rg_ctrl_cell_mask(void)
+static u64 rg_ctrl_cell_mask(void)
 {
     sf_schdl_t (*sfSchdlPtr)[10] = &(get_local_node_infos()->sfAssignMap[0]);
     u8 curRf = get_local_node_infos()->radioFrame;
-    u32 mask = 0;
+    u64 mask = 0;
     u8 k;
     u8 ownIdx = 0;
     u8 fiFrame = 0xFF;
@@ -587,14 +811,14 @@ static u32 rg_ctrl_cell_mask(void)
         }
         if((kind == 2) || rg_ctrl_cell_has_arq_room(kind)){
             u8 slot = (u8)((((u16)rf * 10U) + 1U) * resourceUnitNum / 80U);
-            mask |= (1UL << (slot % resourceUnitNum));
+            mask |= (1ULL << (slot % resourceUnitNum));
         }
         ownIdx++;
     }
     return mask;
 }
 
-static u8 rg_max_gap_slots(u32 mask)
+static u8 rg_max_gap_slots(u64 mask)
 {
     u8 n = resourceUnitNum;
     u8 i;
@@ -605,7 +829,7 @@ static u8 rg_max_gap_slots(u32 mask)
         return n;
     }
     for(i = 0; i < n; i++){
-        if(mask & (1UL << i)){
+        if(mask & (1ULL << i)){
             if(run > maxRun) maxRun = run;
             run = 0;
         }else{
@@ -614,7 +838,7 @@ static u8 rg_max_gap_slots(u32 mask)
     }
     /* close the ring: wrap into the leading zeros */
     for(i = 0; i < n; i++){
-        if(mask & (1UL << i)){
+        if(mask & (1ULL << i)){
             break;
         }
         run++;
@@ -623,10 +847,36 @@ static u8 rg_max_gap_slots(u32 mask)
     return (maxRun > n) ? n : maxRun;
 }
 
+/* Circular distance from idx to the nearest already-occupied slot.  Used as
+ * the tie-breaker when adding a feedback opportunity: with several equally
+ * large holes, rg_max_gap_slots() is equal for every candidate hole, so the
+ * scan-order tie-break otherwise picks a cluster near baseIdx instead of the
+ * midpoints of all holes. */
+static u8 rg_near_dist_slots(u64 mask, u8 idx)
+{
+    u8 n = resourceUnitNum;
+    u8 i;
+    u8 best = n;
+    u8 half = (u8)(n / 2U);
+
+    for(i = 0; i < n; i++){
+        if(mask & (1ULL << i)){
+            u8 d = (idx >= i) ? (u8)(idx - i) : (u8)(i - idx);
+            if(d > half){
+                d = (u8)(n - d);
+            }
+            if(d < best){
+                best = d;
+            }
+        }
+    }
+    return best;
+}
+
 /* How many extra opportunities are needed so that the max gap is <= target?
  * Greedy: put each virtual opportunity in the middle of the largest hole.
  * Returns the count and updates *grid (used for tie-breaking/logging). */
-static u8 rg_plan_feedback_extra(u32 *grid, u8 targetSlots)
+static u8 rg_plan_feedback_extra(u64 *grid, u8 targetSlots)
 {
     u8 extra = 0;
     u8 n = resourceUnitNum;
@@ -637,11 +887,11 @@ static u8 rg_plan_feedback_extra(u32 *grid, u8 targetSlots)
         u8 start = 0;
         u8 bestRun = 0;
         u8 bestMid = 0;
-        u32 g = *grid;
+        u64 g = *grid;
 
         for(i = 0; i < (u8)(2 * n); i++){
             u8 idx = (u8)(i % n);
-            if(g & (1UL << idx)){
+            if(g & (1ULL << idx)){
                 if(run > bestRun){
                     bestRun = run;
                     bestMid = (u8)((start + (run / 2)) % n);
@@ -659,7 +909,7 @@ static u8 rg_plan_feedback_extra(u32 *grid, u8 targetSlots)
         if(bestRun == 0){
             break;
         }
-        *grid |= (1UL << bestMid);
+        *grid |= (1ULL << bestMid);
         extra++;
     }
     return extra;
@@ -680,6 +930,10 @@ static BOOL rg_is_peer_fb_reserved_ru(u8 resourceIdx)
     u8 slots = (u8)NW_RG_PEER_FB_RESERVE_SLOTS;
     u8 stride;
 
+    if(rg_peer_fb_reserve_active && rg_peer_fb_exact_mask)
+    {
+        return ((rg_peer_fb_exact_mask & (1ULL << resourceIdx)) != 0);
+    }
     if((slots == 0) || (n < slots))
     {
         return FALSE;
@@ -692,17 +946,21 @@ static BOOL rg_is_peer_fb_reserved_ru(u8 resourceIdx)
     return ((resourceIdx % stride) == 0);
 }
 
-static u32 rg_peer_fb_reserve_mask(void)
+static u64 rg_peer_fb_reserve_mask(void)
 {
-    u32 mask = 0;
+    u64 mask = 0;
     u8 n = resourceUnitNum;
     u8 i;
 
+    if(rg_peer_fb_reserve_active && rg_peer_fb_exact_mask)
+    {
+        return rg_peer_fb_exact_mask;
+    }
     for(i = 0; i < n; i++)
     {
         if(rg_is_peer_fb_reserved_ru(i))
         {
-            mask |= (1UL << i);
+            mask |= (1ULL << i);
         }
     }
     return mask;
@@ -715,6 +973,16 @@ static BOOL rg_ru_is_available(u8 resourceIdx, u8 dstNodeId)
     if(resourceIdx >= resourceUnitNum){
         return FALSE;
     }
+    if((rg_local_offer_all_mask() & (1ULL << resourceIdx)) != 0){
+        /* Reserve released RUs while they are being offered to a neighbour;
+           otherwise this node could immediately re-allocate its own offer. */
+        return FALSE;
+    }
+    if((rg_remote_offer_all_mask() & (1ULL << resourceIdx)) != 0){
+        /* Another neighbour is offering this RU to its target; do not steal
+           the target's chance to claim it. */
+        return FALSE;
+    }
     if(rg_peer_fb_reserve_active && (!rg_alloc_for_feedback) &&
        rg_is_peer_fb_reserved_ru(resourceIdx)){
         return FALSE;
@@ -723,10 +991,11 @@ static BOOL rg_ru_is_available(u8 resourceIdx, u8 dstNodeId)
     if((p->busy > 0) && (p->nodeId == get_own_node_id())){
         return FALSE;
     }
-    if(rg_link_ru_mask(dstNodeId) & (1UL << resourceIdx)){
+    if(rg_link_ru_mask(dstNodeId) & (1ULL << resourceIdx)){
         return FALSE;
     }
-    if((p->busy == 0) && (p->twoHopNodeMap == 0)){
+    if((p->busy == 0) &&
+       ((p->twoHopNodeMap & (~rg_direct_known_map())) == 0)){
         return TRUE;
     }
     return isExposedResourceReusable(resourceIdx, dstNodeId);
@@ -757,34 +1026,49 @@ static u8 search_available_resource_gap(u8 dstNodeId, u8 number)
     u8 allocated = 0;
     u8 n = resourceUnitNum;
     u8 baseIdx = (u8)((get_own_node_id() * 17U + dstNodeId * 7U) % n);
-    u32 grid = rg_ctrl_cell_mask() | rg_link_ru_mask(dstNodeId);
-    u32 resourceMap = 0;
+    u64 grid = rg_ctrl_cell_mask() | rg_link_ru_mask(dstNodeId);
+    u64 resourceMap = 0;
+    u8 pass;
+    u64 peerOfferAll = rg_peer_offer_all_mask();
+    u8 maxPasses = (peerOfferAll != 0) ? 2 : 1;
     bandInfosOfLink_t *pBandInfosOfLink;
 
     while(allocated < number){
         u8 best = 0xFF;
         u8 bestGap = 0xFF;
+        u8 bestDist = 0;
         u8 k;
 
-        for(k = 0; k < n; k++){
-            u8 idx = (u8)(((u16)baseIdx + k) % n);
-            u8 gap;
+        for(pass = 0; (pass < maxPasses) && (best == 0xFF); pass++){
+            bestGap = 0xFF;
+            bestDist = 0;
+            for(k = 0; k < n; k++){
+                u8 idx = (u8)(((u16)baseIdx + k) % n);
+                u8 gap;
+                u8 dist;
 
-            if(!rg_ru_is_available(idx, dstNodeId)){
-                continue;
-            }
-            gap = rg_max_gap_slots(grid | (1UL << idx));
-            if(gap < bestGap){
-                bestGap = gap;
-                best = idx;
+                if((pass == 0) && (peerOfferAll != 0) &&
+                   ((peerOfferAll & (1ULL << idx)) == 0)){
+                    continue;
+                }
+                if(!rg_ru_is_available(idx, dstNodeId)){
+                    continue;
+                }
+                gap = rg_max_gap_slots(grid | (1ULL << idx));
+                dist = rg_near_dist_slots(grid, idx);
+                if((gap < bestGap) || ((gap == bestGap) && (dist > bestDist))){
+                    bestGap = gap;
+                    bestDist = dist;
+                    best = idx;
+                }
             }
         }
         if(best == 0xFF){
             break;
         }
         rg_reserve_ru(best, dstNodeId);
-        grid |= (1UL << best);
-        resourceMap |= (1UL << best);
+        grid |= (1ULL << best);
+        resourceMap |= (1ULL << best);
         allocated++;
     }
 
@@ -799,7 +1083,7 @@ static u8 search_available_resource_gap(u8 dstNodeId, u8 number)
         bandInfosOfLocalNode.ptpLinkValidMap &= (~(1UL << (dstNodeId - 1)));
     }
 
-    plLog(INF, "FIDBG gapalloc: dst=%u want=%u got=%u map=0x%lx maxgap=%u\r\n",
+    plLog(INF, "FIDBG gapalloc: dst=%u want=%u got=%u map=0x%llx maxgap=%u\r\n",
         dstNodeId, number, allocated, resourceMap, rg_max_gap_slots(grid));
     return allocated;
 }
@@ -841,8 +1125,8 @@ static u8 rg_update_fb_need(u8 dstNodeId, u8 tight, u8 *curFix)
 {
     bandDemandInfos_t *pDemand = &get_local_node_infos()->dataSfDemand[dstNodeId - 1];
     bandInfosOfLink_t *pLink = &bandInfosOfLocalNode.bandInfosOfLink[dstNodeId - 1];
-    u32 ctrlGrid;
-    u32 curGrid;
+    u64 ctrlGrid;
+    u64 curGrid;
     u8 target;
 
     *curFix = 0;
@@ -855,10 +1139,10 @@ static u8 rg_update_fb_need(u8 dstNodeId, u8 tight, u8 *curFix)
 
     /* minimum total from a clean (control-only) grid */
     {
-        u32 plan = ctrlGrid;
+        u64 plan = ctrlGrid;
         u8 minTotal = rg_plan_feedback_extra(&plan, target);
         /* how many more RUs the current placement needs */
-        u32 planCur = curGrid;
+        u64 planCur = curGrid;
         *curFix = rg_plan_feedback_extra(&planCur, target);
         return minTotal;
     }
@@ -871,7 +1155,7 @@ static u8 rg_update_fb_need(u8 dstNodeId, u8 tight, u8 *curFix)
 static u8 rg_feedback_extra_need(u8 tight)
 {
     u8 target = rg_feedback_target_slots(tight);
-    u32 plan = rg_ctrl_cell_mask();
+    u64 plan = rg_ctrl_cell_mask();
     return rg_plan_feedback_extra(&plan, target);
 }
 #endif /* NW_RG_AM_UM_ADAPT */
@@ -947,6 +1231,45 @@ void update_frameInformation_befSendFI()
 }
 
 
+/* A confirmed (busy=2) local RU has priority over neighbours' busy=1
+ * pre-allocations.  Otherwise every period a neighbour's speculative
+ * pre-allocation strips our already-confirmed grant via
+ * isExposedResourceReusable(), and no node can keep a stable allocation.
+ * Only a conflicting confirmed owner with a lower node ID wins; busy=1
+ * pre-allocations yield in confirm_preAllocate_resource(). */
+static BOOL rg_confirmed_owner_conflict(u8 resourceIdx, u8 dstNodeId)
+{
+    resourceUnitStatus_t *pLink;
+    u8 myNodeId = get_own_node_id();
+    int reporter;
+
+    for(reporter = 0; reporter < MAX_NODE_NUM; reporter++)
+    {
+        pLink = &resourceLinkReports[reporter][resourceIdx];
+        if(pLink->busy != 2)
+        {
+            continue;
+        }
+        if((pLink->srcNodeId == 0) ||
+           (pLink->srcNodeId == myNodeId))
+        {
+            continue;
+        }
+        if(pLink->srcNodeId >= myNodeId)
+        {
+            /* The higher-ID confirmed owner will yield on its own side. */
+            continue;
+        }
+        if(isInterferenceNeighbor(myNodeId, pLink->dstNodeId) ||
+           isInterferenceNeighbor(dstNodeId, pLink->srcNodeId) ||
+           isInterferenceNeighbor(myNodeId, pLink->srcNodeId))
+        {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 /**
   ****************************************************************************************
   * @brief detect resource allocation conflict
@@ -962,7 +1285,7 @@ void detect_resource_conflict()
 {
     int i,j;
     u32 ptpLinkValidMap;
-    u32 resourceOfUsedMap;
+    u64 resourceOfUsedMap;
 #ifdef SUPPORT_PTP_OPTIMIZE
     resourceAllocateStatus_t * pResourceAllocateStatus;
 #endif
@@ -983,7 +1306,7 @@ void detect_resource_conflict()
             resourceCnt = 0;
             for(j = 0; j < resourceUnitNum; j++){
                 //judge whether resource unit has allocated to local node
-                if((resourceOfUsedMap & (1UL << j)) != 0) {
+                if((resourceOfUsedMap & (1ULL << j)) != 0) {
                     resourceCnt += 1;
 
 #ifdef SUPPORT_PTP_OPTIMIZE
@@ -996,7 +1319,14 @@ void detect_resource_conflict()
                     ifConflict = ((!((pResourceAllocateStatus->busy == 2) && (pResourceAllocateStatus->ptpNodeMap & (~(1UL << (dstNodeId-1)))))) ...
                                  && (!((pResourceAllocateStatus->busy == 2) && (pResourceAllocateStatus->nodeIdFromDstFi != myNodeId))));
 #else
-                    isConflict = !isExposedResourceReusable(j,dstNodeId);
+                    if(resourceAllocateTable[j].busy == 2)
+                    {
+                        isConflict = rg_confirmed_owner_conflict(j,dstNodeId);
+                    }
+                    else
+                    {
+                        isConflict = !isExposedResourceReusable(j,dstNodeId);
+                    }
 #endif 
                     //
                  if(isConflict){   //resource conflict happened
@@ -1008,7 +1338,7 @@ void detect_resource_conflict()
                             plLog(ERR,"%s,%s:pBandInfosOfLink->grantedResourceUnitNum(%d) is less than 0",__FILE__,__FUNCTION__,(unsigned int)(pBandInfosOfLink->grantedResourceUnitNum)); 
                         }
 
-                        pBandInfosOfLink->resourceOfUsedMap &= (~(1UL << j));
+                        pBandInfosOfLink->resourceOfUsedMap &= (~(1ULL << j));
 
                         //update FI resource status
                         if(frameResourceInfos.resourceUnitStatus[j].srcNodeId == myNodeId){
@@ -1049,15 +1379,34 @@ void confirm_preAllocate_resource()
 {
     int i,j;
     u32 ptpLinkValidMap;
-    u32 resourceOfWaitUsedMap;
+    u64 resourceOfWaitUsedMap;
     resourceAllocateStatus_t * pResourceAllocateStatus;
     bandInfosOfLink_t *        pBandInfosOfLink;
     BOOL  isSuccess;
     int   resourceCnt;
     u8 myNodeId = get_own_node_id();
+    u8 waitCnt = 0;
+    u8 okCnt = 0;
+    u8 failExtCnt = 0;
+    u8 failBusy1Cnt = 0;
+    u32 oneHopMap = get_neighbour_list()->nListFor1HopMap;
+    u32 directKnownMap;
+    u8 k;
+    BOOL twoHopExternal;
     u8 dstNodeId;           
     //confirm preallocated resource of every ptp link
     ptpLinkValidMap = bandInfosOfLocalNode.ptpLinkValidMap;
+    /* A node whose FI we receive is directly visible even if the beacon-derived
+     * one-hop list has not caught up yet.  Treat it as a one-hop node when
+     * deciding whether an occupancy report is a true hidden-node conflict. */
+    directKnownMap = oneHopMap;
+    for(k = 0; k < MAX_NODE_NUM; k++)
+    {
+        if(s_neighborDemandInfo[k].valid)
+        {
+            directKnownMap |= (1UL << k);
+        }
+    }
     for(i = 0; i < MAX_NODE_NUM; i++){
         //judge whether ptp link exit
         if((i != (myNodeId - 1)) && ((ptpLinkValidMap & (1UL << i)) != 0)){
@@ -1068,7 +1417,7 @@ void confirm_preAllocate_resource()
             resourceCnt = 0;
             for(j = 0; j < resourceUnitNum; j++){
                 //judge whether resource unit has pre-allocated to local node
-                if((resourceOfWaitUsedMap & (1UL << j)) != 0) {
+                if((resourceOfWaitUsedMap & (1ULL << j)) != 0) {
                     resourceCnt += 1;
 
                     //get resource allocation information from resourceAllocateTable which
@@ -1080,21 +1429,61 @@ void confirm_preAllocate_resource()
                     isSuccess = ((!((pResourceAllocateStatus->busy > 0) && (pResourceAllocateStatus->ptpNodeMap & (~(1UL << (dstNodeId-1)))))) ...
                                  && (!((pResourceAllocateStatus->busy > 2) && (pResourceAllocateStatus->nodeIdFromDstFi != myNodeId))));
 #else
+                    /* In a fully visible mesh the two-hop occupancy bitmap can
+                     * contain other one-hop nodes because every neighbour
+                     * rebroadcasts the reporters it heard.  Those nodes are
+                     * already covered by the one-hop FI/claim path; only
+                     * occupancy from nodes outside the one-hop set is a true
+                     * hidden-node conflict here. */
+                    twoHopExternal = ((pResourceAllocateStatus->twoHopNodeMap &
+                                       (~directKnownMap)) != 0);
                     isSuccess = ((pResourceAllocateStatus->nodeId == myNodeId) &&
-                                 (pResourceAllocateStatus->twoHopNodeMap == 0)) ||
+                                 (!twoHopExternal)) ||
                                 isExposedResourceReusable(j,dstNodeId);
+                    /* Two neighbours may pre-allocate the same free RU in the
+                     * same FI period.  Their FI snapshots then each overwrite
+                     * the other's owner and both pre-allocations fail, so all
+                     * nodes lose the RU.  Resolve a simultaneous pre-allocation
+                     * deterministically by lower node ID: the lower-ID owner
+                     * confirms and broadcasts busy=2, and the higher-ID owner
+                     * backs off next period. */
+                    if((!isSuccess) &&
+                       (pResourceAllocateStatus->busy == 1) &&
+                       (!twoHopExternal) &&
+                       (pResourceAllocateStatus->nodeId != 0) &&
+                       (pResourceAllocateStatus->nodeId != myNodeId) &&
+                       (myNodeId < pResourceAllocateStatus->nodeId))
+                    {
+                        isSuccess = TRUE;
+                    }
 #endif 
+                    if(isSuccess)
+                    {
+                        okCnt++;
+                    }
+                    else
+                    {
+                        waitCnt++;
+                        if(twoHopExternal)
+                        {
+                            failExtCnt++;
+                        }
+                        else if(pResourceAllocateStatus->busy == 1)
+                        {
+                            failBusy1Cnt++;
+                        }
+                    }
                     //
                     if(isSuccess){   //confirm pre-allocate resource
 
                         //add confirmed pre-allocated resource to allocated resource table
                         pBandInfosOfLink->grantedResourceUnitNum += 1;
 
-                        //assert((pBandInfosOfLink->resourceOfUsedMap & (1UL << j)) == 0); //pre-allocated resource mustn't be allocated before
-                        if((pBandInfosOfLink->resourceOfUsedMap & (1UL << j)) != 0){
+                        //assert((pBandInfosOfLink->resourceOfUsedMap & (1ULL << j)) == 0); //pre-allocated resource mustn't be allocated before
+                        if((pBandInfosOfLink->resourceOfUsedMap & (1ULL << j)) != 0){
                             plLog(ERR,"%s,%s:pBandInfosOfLink->resourceOfUsedMap[%d bit] is not equal to 0",__FILE__,__FUNCTION__,j); 
                         }
-                        pBandInfosOfLink->resourceOfUsedMap |= ((1UL << j));
+                        pBandInfosOfLink->resourceOfUsedMap |= ((1ULL << j));
 
                         //update FI resource status 
                         frameResourceInfos.resourceUnitStatus[j].busy = 2;
@@ -1128,6 +1517,13 @@ void confirm_preAllocate_resource()
                 bandInfosOfLocalNode.ptpLinkValidMap &= (~(1UL << (dstNodeId-1)));
             }
         }
+    }
+    if(waitCnt != 0)
+    {
+        plLog(INF, "FIDBG confirm: node=%u ok=%u wait=%u failBusy1=%u failExt=%u oneHop=0x%x direct=0x%x\r\n",
+            (unsigned int)myNodeId, (unsigned int)okCnt, (unsigned int)waitCnt,
+            (unsigned int)failBusy1Cnt, (unsigned int)failExtCnt,
+            (unsigned int)oneHopMap, (unsigned int)directKnownMap);
     }
 }
 
@@ -1180,6 +1576,181 @@ static u8 rg_link_keep_ru(u8 linkId)
         keep = pDemand->fbRuNeed;
     }
     return keep;
+}
+
+/* Fast-lane links keep one confirmable base RU.  The same eligibility rules
+ * are used for creating that base and for reclaiming surplus above it. */
+#if (NW_RG_FAST_LANE_RU > 0)
+static BOOL rg_fast_lane_eligible(u8 linkId)
+{
+    bandDemandInfos_t *pDemand = &get_local_node_infos()->dataSfDemand[linkId];
+
+    if(max_node_cnt > (u8)NW_RG_FAST_LANE_MAX_NODES)
+    {
+        return FALSE;
+    }
+    if((pDemand->amActive != 0) || (pDemand->amGuardCnt != 0) ||
+       (pDemand->fbHoldCnt != 0) || (pDemand->tatalArqDemandByteNum != 0))
+    {
+        return FALSE;
+    }
+    if((pDemand->fbRuNeed != 0) || (pDemand->peerFbRuNeed != 0) ||
+       (pDemand->amWinUsed != 0) || (pDemand->has_retx_cnt != 0))
+    {
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* Lite alpha-fair / age priority for the main allocation pass.  Lower current
+ * service receives a higher score, older unsatisfied demand receives a boost,
+ * and larger demand gets proportionally more weight.  The fairness-floor pass
+ * and the feedback-reserve pass run before this ordering. */
+static u32 rg_link_priority_score(u8 linkId)
+{
+    bandDemandInfos_t *pDemand = &get_local_node_infos()->dataSfDemand[linkId];
+    bandInfosOfLink_t *pLink = &bandInfosOfLocalNode.bandInfosOfLink[linkId];
+    u32 demand;
+    u32 service;
+    u32 age;
+
+    demand = (u32)pDemand->totalDemandDataSfNum;
+    if(demand == 0)
+    {
+        return 0;
+    }
+    age = (u32)pDemand->demandAge + 1U;
+    if(age > 1023U)
+    {
+        age = 1023U;
+    }
+    service = (u32)pLink->grantedResourceUnitNum +
+              (u32)pLink->waitingForGrantResourceUnitNum + 1U;
+    return (age * (demand + 1U) * 256U) / service;
+}
+
+/* Highest one-hop demand snapshot reported in the neighbours' most recent FI.
+ * This is a pressure hint for reclaiming our own idle surplus, not a direct
+ * grant to another node. */
+static u8 rg_neighbor_demand_pressure(u8 *pOutNodeId)
+{
+    neighborList_t *pNbr = get_neighbour_list();
+    u32 oneHopMap = pNbr->nListFor1HopMap;
+    u8 myNodeId = get_own_node_id();
+    u8 maxRu = 0;
+    u8 maxNodeId = 0;
+    u32 bestScore = 0;
+    u32 score;
+    u8 i;
+    u8 j;
+
+    for(i = 0; i < MAX_NODE_NUM; i++)
+    {
+        nwNeighborDemandInfo_t *pInfo;
+        if((i == (u8)(myNodeId - 1)) || ((oneHopMap & (1UL << i)) == 0))
+        {
+            continue;
+        }
+        pInfo = &s_neighborDemandInfo[i];
+        if(!pInfo->valid)
+        {
+            continue;
+        }
+        for(j = 0; j < MAX_NODE_NUM; j++)
+        {
+            if(pInfo->reportMap & (1UL << j))
+            {
+                if(pInfo->ru[j] > maxRu)
+                {
+                    maxRu = pInfo->ru[j];
+                }
+                score = (u32)pInfo->ru[j] * ((u32)pInfo->age[j] + 1U);
+                if(score > bestScore)
+                {
+                    bestScore = score;
+                    maxNodeId = (u8)(i + 1);
+                }
+            }
+        }
+    }
+    if(pOutNodeId != TX_NULL)
+    {
+        *pOutNodeId = maxNodeId;
+    }
+    return maxRu;
+}
+#endif
+
+/* Number of neighbour TX RUs currently advertised to this node. */
+static u8 rg_peer_grant_count(u8 peerNodeId)
+{
+    u8 myId = get_own_node_id();
+    u8 i;
+    u8 cnt = 0;
+
+    if((peerNodeId == 0) || (peerNodeId > MAX_NODE_NUM) || (myId == 0))
+    {
+        return 0;
+    }
+    for(i = 0; i < resourceUnitNum; i++)
+    {
+        resourceUnitStatus_t *p = &resourceLinkReports[peerNodeId - 1][i];
+        if((p->busy > 0) && (p->srcNodeId == peerNodeId) &&
+           (p->dstNodeId == myId))
+        {
+            cnt++;
+        }
+    }
+    return cnt;
+}
+
+/* Data-RU capacity.  SF1 control cells are separate from the data grid; the
+ * logs confirm all resourceUnitNum data RUs can be granted while 4 control
+ * cells are armed.  The control-cell mask is used only for AM gap planning. */
+static u8 rg_data_ru_capacity(void)
+{
+    return resourceUnitNum;
+}
+
+/* Count active one-hop flows in both directions (local TX + neighbour TX to
+ * us).  Under equal priority this is the number of shares in the data pool. */
+static u8 rg_active_link_count(void)
+{
+    neighborList_t *pNbr = get_neighbour_list();
+    localNodeInfos_t *pLocal = get_local_node_infos();
+    u32 oneHopMap = pNbr->nListFor1HopMap;
+    u8 myId = get_own_node_id();
+    u8 i;
+    u8 cnt = 0;
+
+    if(myId == 0)
+    {
+        return 1;
+    }
+    for(i = 0; i < MAX_NODE_NUM; i++)
+    {
+        if((i == (u8)(myId - 1)) || ((oneHopMap & (1UL << i)) == 0))
+        {
+            continue;
+        }
+        if(pLocal->dataSfDemand[i].tatalDemandDataByteNum >= NW_RG_FAIR_MIN_FLOW_BYTES)
+        {
+            cnt++;
+        }
+        if(s_neighborDemandInfo[i].valid)
+        {
+            u8 j;
+            for(j = 0; j < MAX_NODE_NUM; j++)
+            {
+                if(((s_neighborDemandInfo[i].reportMap & (1UL << j)) != 0) &&
+                   (s_neighborDemandInfo[i].bytes[j] >= NW_RG_FAIR_MIN_FLOW_BYTES))
+                {
+                    cnt++;
+                }
+            }
+        }
+    }
+    return (cnt == 0) ? 1 : cnt;
 }
 
 /* Pick a donor with the largest allocatable surplus.  Prefer links that do
@@ -1244,6 +1815,15 @@ static u8 rg_find_data_donor(u8 dstLinkId, u8 *outSurplus)
 
 /* Allocate feedback RUs.  Free RUs are used first; if the pool is full the
  * required amount is taken from the link with the largest data surplus. */
+static void rg_note_feedback_alloc(u8 dstNodeId, u64 beforeMask)
+{
+    bandInfosOfLink_t *pLink = &bandInfosOfLocalNode.bandInfosOfLink[dstNodeId - 1];
+    bandDemandInfos_t *pDemand = &get_local_node_infos()->dataSfDemand[dstNodeId - 1];
+    u64 nowMask = pLink->resourceOfUsedMap | pLink->resourceOfWaitUsedMap;
+
+    pDemand->fbRuMask |= (nowMask & (~beforeMask));
+}
+
 static u8 rg_alloc_feedback_ru(u8 dstNodeId, u8 need)
 {
     u8 got;
@@ -1251,14 +1831,19 @@ static u8 rg_alloc_feedback_ru(u8 dstNodeId, u8 need)
     u8 donorSurplus;
     u8 donorLid;
     u8 gotNow;
+    bandInfosOfLink_t *pLink;
+    u64 beforeMask;
 
     if(need == 0)
     {
         return 0;
     }
+    pLink = &bandInfosOfLocalNode.bandInfosOfLink[dstNodeId - 1];
+    beforeMask = pLink->resourceOfUsedMap | pLink->resourceOfWaitUsedMap;
     rg_alloc_for_feedback = 1;
     got = rg_alloc_new(dstNodeId, need, TRUE);
     rg_alloc_for_feedback = 0;
+    rg_note_feedback_alloc(dstNodeId, beforeMask);
     remaining = (u8)(need - got);
     while(remaining > 0)
     {
@@ -1275,9 +1860,12 @@ static u8 rg_alloc_feedback_ru(u8 dstNodeId, u8 need)
             dstNodeId, need, donorSurplus, (unsigned int)(donorLid + 1));
         release_resource_with_jitter((u8)(donorLid + 1), donorSurplus);
         update_bandDemand_localNodeBase((u8)(donorLid + 1));
+        pLink = &bandInfosOfLocalNode.bandInfosOfLink[dstNodeId - 1];
+        beforeMask = pLink->resourceOfUsedMap | pLink->resourceOfWaitUsedMap;
         rg_alloc_for_feedback = 1;
         gotNow = rg_alloc_new(dstNodeId, donorSurplus, TRUE);
         rg_alloc_for_feedback = 0;
+        rg_note_feedback_alloc(dstNodeId, beforeMask);
         got = (u8)(got + gotNow);
         if(gotNow == 0)
         {
@@ -1330,9 +1918,12 @@ static void rg_feedback_reserve_pass(void)
         if((pDemand->tatalDemandDataByteNum == 0) &&
            (pDemand->amWinUsed == 0))
         {
-            /* Pure feedback link: nobody needs these RUs for data. */
+            /* Pure feedback link: nobody needs these RUs for data.  If the
+               current placement is already off-grid, rebuild all of them even
+               when alloc<target; only adding the deficit would keep the old
+               clustered RUs forever. */
             if((alloc > target) ||
-               ((alloc == target) && (pDemand->fbCurFix > 0)))
+               ((target > 0) && (pDemand->fbCurFix > 0)))
             {
                 plLog(INF,"FIDBG fb rebuild: node%u oldAlloc=%u target=%u curFix=%u\r\n",
                     (unsigned int)(i + 1), alloc, target, pDemand->fbCurFix);
@@ -1374,7 +1965,8 @@ static BOOL rg_release_ru_at(u8 dstNodeId, u8 resourceIdx)
 {
     bandInfosOfLink_t *pLink;
     resourceAllocateStatus_t *p;
-    u32 bit;
+    bandDemandInfos_t *pDemand;
+    u64 bit;
 
     if((dstNodeId == 0) || (dstNodeId > MAX_NODE_NUM) ||
        (resourceIdx >= resourceUnitNum))
@@ -1382,7 +1974,8 @@ static BOOL rg_release_ru_at(u8 dstNodeId, u8 resourceIdx)
         return FALSE;
     }
     pLink = &bandInfosOfLocalNode.bandInfosOfLink[dstNodeId - 1];
-    bit = (1UL << resourceIdx);
+    pDemand = &get_local_node_infos()->dataSfDemand[dstNodeId - 1];
+    bit = (1ULL << resourceIdx);
     if((pLink->resourceOfWaitUsedMap & bit) != 0)
     {
         pLink->resourceOfWaitUsedMap &= (~bit);
@@ -1398,6 +1991,7 @@ static BOOL rg_release_ru_at(u8 dstNodeId, u8 resourceIdx)
         return FALSE;
     }
 
+    pDemand->fbRuMask &= (~bit);
     frameResourceInfos.resourceUnitStatus[resourceIdx].busy    = 0;
     frameResourceInfos.resourceUnitStatus[resourceIdx].ptpFlag = 0;
     frameResourceInfos.resourceUnitStatus[resourceIdx].srcNodeId = 0;
@@ -1433,7 +2027,7 @@ static void rg_release_peer_reserved_rus(void)
     localNodeInfos_t *pLocal = get_local_node_infos();
     u32 oneHopMap = get_neighbour_list()->nListFor1HopMap;
     u8 myLid = (u8)(get_own_node_id() - 1);
-    u32 reservedMask;
+    u64 reservedMask;
     u8 i;
 
     if(!rg_peer_fb_reserve_active)
@@ -1450,7 +2044,7 @@ static void rg_release_peer_reserved_rus(void)
     {
         bandDemandInfos_t *pDemand;
         bandInfosOfLink_t *pLink;
-        u32 held;
+        u64 held;
         u8 r;
 
         if((i == myLid) || ((oneHopMap & (1UL << i)) == 0))
@@ -1471,17 +2065,93 @@ static void rg_release_peer_reserved_rus(void)
         }
         for(r = 0; r < resourceUnitNum; r++)
         {
-            if((held & (1UL << r)) != 0)
+            if((held & (1ULL << r)) != 0)
             {
                 rg_release_ru_at((u8)(i + 1), r);
             }
         }
         update_bandDemand_localNodeBase((u8)(i + 1));
-        plLog(INF,"FIDBG peer fb release: node%u freedMask=0x%lx\r\n",
+        plLog(INF,"FIDBG peer fb release: node%u freedMask=0x%llx\r\n",
             (unsigned int)(i + 1), held);
     }
 }
 #endif
+
+/* Release RUs that the previous period's per-RU utilization mask marked as
+ * granted-but-unused.  Any remaining amount falls back to the generic
+ * jitter release (e.g. when the grant set changed too recently). */
+static u8 rg_release_idle_surplus(u8 dstNodeId, u64 idleMask, u8 number)
+{
+    u8 released = 0;
+    int i;
+
+    for(i = 0; (i < resourceUnitNum) && (released < number); i++)
+    {
+        if((idleMask & (1ULL << i)) != 0)
+        {
+            if(rg_release_ru_at(dstNodeId, (u8)i))
+            {
+                released++;
+            }
+        }
+    }
+    return released;
+}
+
+/* Fair release must not tear down the exact ARQ feedback RUs or the peer's
+ * reserved feedback slots.  Release waiting data RUs first, then granted data
+ * RUs, and stop when the requested count or the feedback-safe set is exhausted. */
+static u8 rg_release_fair_surplus(u8 dstNodeId, u8 number)
+{
+    bandInfosOfLink_t *pLink = &bandInfosOfLocalNode.bandInfosOfLink[dstNodeId - 1];
+    bandDemandInfos_t *pDemand = &get_local_node_infos()->dataSfDemand[dstNodeId - 1];
+    u8 released = 0;
+    int i;
+
+    for(i = 0; (i < resourceUnitNum) && (released < number); i++)
+    {
+        u64 bit = (1ULL << i);
+        if((pDemand->fbRuMask & bit) != 0)
+        {
+            continue;
+        }
+#if NW_RG_AM_UM_ADAPT
+        if(rg_is_peer_fb_reserved_ru((u8)i))
+        {
+            continue;
+        }
+#endif
+        if((pLink->resourceOfWaitUsedMap & bit) != 0)
+        {
+            if(rg_release_ru_at(dstNodeId, (u8)i))
+            {
+                released++;
+            }
+        }
+    }
+    for(i = 0; (i < resourceUnitNum) && (released < number); i++)
+    {
+        u64 bit = (1ULL << i);
+        if((pDemand->fbRuMask & bit) != 0)
+        {
+            continue;
+        }
+#if NW_RG_AM_UM_ADAPT
+        if(rg_is_peer_fb_reserved_ru((u8)i))
+        {
+            continue;
+        }
+#endif
+        if((pLink->resourceOfUsedMap & bit) != 0)
+        {
+            if(rg_release_ru_at(dstNodeId, (u8)i))
+            {
+                released++;
+            }
+        }
+    }
+    return released;
+}
 
 void preAllocate_new_resource()
 {
@@ -1499,6 +2169,29 @@ void preAllocate_new_resource()
     u8 maxStep;
     s16 demandDiff;
     u8 number;
+    u8 neighborRu;
+    u8 neighborNode;
+    u8 releaseStep;
+    u8 idleReleased;
+    u64 beforeReleaseMask;
+    u64 afterReleaseMask;
+    u64 releasedMask;
+    BOOL fairRebalance;
+    u8 fairTarget;
+    u8 activeLinks;
+    u8 dataRu;
+    u8 peerGrant;
+    u8 peerDemand;
+    u8 ownDemand;
+    const nwNeighborDemandInfo_t* pPeerDemand;
+    u8 linkOrder[MAX_NODE_NUM];
+    u32 linkOrderScore[MAX_NODE_NUM];
+    u8 linkOrderCnt;
+    u8 scanLid;
+    u8 tmpLink;
+    u8 a;
+    u8 b;
+    u32 tmpScore;
     u32 oneHopMap = get_neighbour_list()->nListFor1HopMap;
 
     pLocalNodeInfo = get_local_node_infos();
@@ -1522,12 +2215,29 @@ void preAllocate_new_resource()
     rg_release_peer_reserved_rus();
     {
         static u8 s_lastPeerFbReserve = 0;
-        if(s_lastPeerFbReserve != rg_peer_fb_reserve_active)
+        static u8 s_lastPeerFbSlots = 0;
+        u8 slots = 0;
+
+        if(rg_peer_fb_reserve_active)
+        {
+            u64 mask = rg_peer_fb_reserve_mask();
+            u8 b;
+            for(b = 0; b < resourceUnitNum; b++)
+            {
+                if(mask & (1ULL << b))
+                {
+                    slots++;
+                }
+            }
+        }
+        if((s_lastPeerFbReserve != rg_peer_fb_reserve_active) ||
+           (s_lastPeerFbSlots != slots))
         {
             s_lastPeerFbReserve = rg_peer_fb_reserve_active;
+            s_lastPeerFbSlots = slots;
             plLog(INF,"FIDBG peer fb reserve: active=%u slots=%u\r\n",
                 rg_peer_fb_reserve_active,
-                (unsigned int)NW_RG_PEER_FB_RESERVE_SLOTS);
+                (unsigned int)slots);
         }
     }
 #endif
@@ -1572,7 +2282,39 @@ void preAllocate_new_resource()
        already have given some links their first RU */
     linkId = startLink;
 
-    for(i = 0; i < MAX_NODE_NUM; i++){
+    /* Build a priority order for the main pass: older unsatisfied demand and
+     * lower current service first, with the rotating link order as tie-break. */
+    linkOrderCnt = 0;
+    for(scanLid = 0; scanLid < MAX_NODE_NUM; scanLid++)
+    {
+        if((scanLid != (u8)(myNodeId - 1)) &&
+           ((oneHopMap & (1UL << scanLid)) != 0))
+        {
+            linkOrder[linkOrderCnt] = scanLid;
+            linkOrderScore[linkOrderCnt] = rg_link_priority_score(scanLid);
+            linkOrderCnt++;
+        }
+    }
+    for(a = 0; a < linkOrderCnt; a++)
+    {
+        for(b = (u8)(a + 1); b < linkOrderCnt; b++)
+        {
+            u32 distA = (u32)((linkOrder[a] + MAX_NODE_NUM - startLink) % MAX_NODE_NUM);
+            u32 distB = (u32)((linkOrder[b] + MAX_NODE_NUM - startLink) % MAX_NODE_NUM);
+            if((linkOrderScore[b] > linkOrderScore[a]) ||
+               ((linkOrderScore[b] == linkOrderScore[a]) && (distB < distA)))
+            {
+                tmpLink = linkOrder[a];
+                linkOrder[a] = linkOrder[b];
+                linkOrder[b] = tmpLink;
+                tmpScore = linkOrderScore[a];
+                linkOrderScore[a] = linkOrderScore[b];
+                linkOrderScore[b] = tmpScore;
+            }
+        }
+    }
+    for(i = 0; i < linkOrderCnt; i++){
+        linkId = linkOrder[i];
         
         if(linkId != (myNodeId - 1)){   //valid linkId
             /* Mesh: only allocate/release resources toward one-hop neighbors. */
@@ -1603,6 +2345,79 @@ void preAllocate_new_resource()
                 }
 #endif
 
+#if (NW_RG_FAST_LANE_RU > 0)
+                /* Fast lane for sparse/short bursts (e.g. ping).  Once this
+                   min grant is confirmed it stays in the FI-visible schedule,
+                   so a new burst does not have to wait for a fresh
+                   pre-allocate/confirm/schedule pipeline.  Only enable on the
+                   small-network test case and do not disturb AM links that
+                   need the feedback grid / window. */
+                if((totalDemandNum < (u8)NW_RG_FAST_LANE_RU) &&
+                   rg_fast_lane_eligible(linkId))
+                {
+                    totalDemandNum = (u8)NW_RG_FAST_LANE_RU;
+                }
+#endif
+
+                /* While a link has recent AM/ARQ/feedback activity, its grant
+                 * may carry feedback RUs that data-RU utilization does not
+                 * reflect.  Do not let demand hysteresis tear that grant down;
+                 * new data demand above the existing grant still allocates. */
+                if((pBandDemandInfos->amGuardCnt != 0) &&
+                   (totalDemandNum < allocatedTotal))
+                {
+                    totalDemandNum = allocatedTotal;
+                }
+
+                fairRebalance = FALSE;
+#if NW_RG_FAIR_REBALANCE_ENABLE
+                pPeerDemand = nw_resource_grant_get_neighbor_demand((u8)(linkId + 1));
+                if((pBandDemandInfos->tatalDemandDataByteNum >= NW_RG_FAIR_MIN_FLOW_BYTES) &&
+                   (allocatedTotal > 0) &&
+                   (pPeerDemand != TX_NULL) && pPeerDemand->valid &&
+                   ((pPeerDemand->reportMap & (1UL << (myNodeId - 1))) != 0) &&
+                   (pPeerDemand->bytes[myNodeId - 1] >= NW_RG_FAIR_MIN_FLOW_BYTES))
+                {
+                    peerGrant = rg_peer_grant_count((u8)(linkId + 1));
+                    peerDemand = pPeerDemand->ru[myNodeId - 1];
+                    ownDemand = totalDemandNum;
+                    activeLinks = rg_active_link_count();
+                    dataRu = rg_data_ru_capacity();
+                    if(activeLinks <= 1)
+                    {
+                        fairTarget = dataRu;
+                    }
+                    else if((activeLinks == 2) && (peerDemand < (u8)(dataRu / 2)))
+                    {
+                        /* Water-filling: a small reverse flow gets room for its
+                           data/feedback need, the rest stays available to us. */
+                        fairTarget = (u8)(dataRu - peerDemand);
+                    }
+                    else
+                    {
+                        fairTarget = (u8)(dataRu / activeLinks);
+                    }
+                    if(fairTarget > ownDemand)
+                    {
+                        fairTarget = ownDemand;
+                    }
+                    if(fairTarget < (u8)(pBandDemandInfos->fbRuNeed + NW_RG_FAST_LANE_RU))
+                    {
+                        fairTarget = (u8)(pBandDemandInfos->fbRuNeed + NW_RG_FAST_LANE_RU);
+                    }
+                    if((allocatedTotal > (u8)(fairTarget + NW_RG_FAIR_HYSTERESIS_RU)) &&
+                       (totalDemandNum > fairTarget))
+                    {
+                        plLog(INF, "FIDBG fair: link=%u own=%u peerGrant=%u peerDemand=%u active=%u dataRu=%u target=%u demand=%u\r\n",
+                              (unsigned int)(linkId + 1), (unsigned int)allocatedTotal,
+                              (unsigned int)peerGrant, (unsigned int)peerDemand,
+                              (unsigned int)activeLinks, (unsigned int)dataRu,
+                              (unsigned int)fairTarget, (unsigned int)totalDemandNum);
+                        totalDemandNum = fairTarget;
+                        fairRebalance = TRUE;
+                    }
+                }
+#endif
                 demandDiff = (s16)totalDemandNum - (s16)allocatedTotal;
 
 #if NW_RG_AM_UM_ADAPT
@@ -1631,6 +2446,59 @@ void preAllocate_new_resource()
                           allocatedTotal, number);
                     search_available_resource(linkId+1, 0, number,
                                               FIDBG_NODE2_TX_STRIDE);
+                }else
+#endif
+#if (NW_RG_FAST_LANE_RU > 0)
+                if((totalDemandNum > 0) &&
+                   (totalDemandNum <= (u8)NW_RG_FAST_LANE_RU) &&
+                   (allocatedTotal > (u8)NW_RG_FAST_LANE_RU) &&
+                   rg_fast_lane_eligible(linkId) &&
+                   pBandDemandInfos->ruUtilValid &&
+                   (pBandDemandInfos->ruUtilAvg <= (u8)NW_RG_SURPLUS_UTIL_LOW_PCT))
+                {
+                    number = (u8)(allocatedTotal - (u8)NW_RG_FAST_LANE_RU);
+                    neighborRu = rg_neighbor_demand_pressure(&neighborNode);
+                    releaseStep = (u8)NW_RG_SURPLUS_RELEASE_STEP;
+                    if(neighborRu >= (u8)NW_RG_NEIGHBOR_PRESSURE_RU)
+                    {
+                        releaseStep = (u8)NW_RG_NEIGHBOR_RELEASE_STEP;
+                    }
+                    if(number > releaseStep)
+                    {
+                        number = releaseStep;
+                    }
+                    beforeReleaseMask = pBandInfosOfLink->resourceOfUsedMap |
+                                        pBandInfosOfLink->resourceOfWaitUsedMap;
+                    idleReleased = rg_release_idle_surplus(linkId+1,
+                                                          pBandDemandInfos->ruIdleMaskLast,
+                                                          number);
+                    if(idleReleased < number)
+                    {
+                        release_resource_with_jitter(linkId+1, (u8)(number - idleReleased));
+                    }
+                    afterReleaseMask = pBandInfosOfLink->resourceOfUsedMap |
+                                       pBandInfosOfLink->resourceOfWaitUsedMap;
+                    releasedMask = beforeReleaseMask & (~afterReleaseMask);
+                    if((releasedMask != 0) && (neighborNode != 0))
+                    {
+                        u8 offerPeer = (u8)(neighborNode - 1);
+                        if(s_localOfferMask[offerPeer] == 0)
+                        {
+                            s_localOfferSeq[offerPeer]++;
+                        }
+                        s_localOfferMask[offerPeer] |= releasedMask;
+                        s_localOfferAge[offerPeer] = 0;
+                        plLog(INF, "FIDBG xfer offer: from=%u to=%u mask=0x%llx seq=%u\r\n",
+                            (unsigned int)get_own_node_id(), (unsigned int)neighborNode,
+                            (unsigned long long)releasedMask,
+                            (unsigned int)s_localOfferSeq[offerPeer]);
+                    }
+                    plLog(INF, "FIDBG surplus release: node%d target=%u alloc=%u avg=%u%% neighbor=%u idle=%u release=%u\r\n",
+                        linkId + 1, (unsigned int)totalDemandNum,
+                        (unsigned int)allocatedTotal,
+                        (unsigned int)pBandDemandInfos->ruUtilAvg,
+                        (unsigned int)neighborRu, (unsigned int)idleReleased,
+                        (unsigned int)number);
                 }else
 #endif
                 if((totalDemandNum > 0) && (allocatedTotal == 0)){
@@ -1682,24 +2550,65 @@ void preAllocate_new_resource()
                         number = DEMAND_JITTER_MAX_STEP;
                     }
                     rg_alloc_new(linkId+1, number, pBandDemandInfos->amActive);
-                }else if(demandDiff < -DEMAND_JITTER_HYSTERESIS){
-                    //demand is smaller than current allocation, release resource
-                    number = (u8)(-demandDiff - DEMAND_JITTER_HYSTERESIS);
-                    if(number > DEMAND_JITTER_MAX_STEP){
-                        number = DEMAND_JITTER_MAX_STEP;
+                }else if((demandDiff < -DEMAND_JITTER_HYSTERESIS) ||
+                         (fairRebalance && (demandDiff < 0))){
+                    if(fairRebalance)
+                    {
+                        //release only the over-share above the equal RU share
+                        number = (u8)(allocatedTotal - totalDemandNum);
+                        if(number > (u8)NW_RG_FAIR_REBALANCE_STEP)
+                        {
+                            number = (u8)NW_RG_FAIR_REBALANCE_STEP;
+                        }
+                        beforeReleaseMask = pBandInfosOfLink->resourceOfUsedMap |
+                                            pBandInfosOfLink->resourceOfWaitUsedMap;
                     }
-                    release_resource_with_jitter(linkId+1, number);
+                    else
+                    {
+                        //demand is smaller than current allocation, release resource
+                        number = (u8)(-demandDiff - DEMAND_JITTER_HYSTERESIS);
+                        if(number > DEMAND_JITTER_MAX_STEP){
+                            number = DEMAND_JITTER_MAX_STEP;
+                        }
+                    }
+                    if(fairRebalance)
+                    {
+                        number = rg_release_fair_surplus(linkId + 1, number);
+                    }
+                    else
+                    {
+                        release_resource_with_jitter(linkId+1, number);
+                    }
+                    if(fairRebalance)
+                    {
+                        afterReleaseMask = pBandInfosOfLink->resourceOfUsedMap |
+                                           pBandInfosOfLink->resourceOfWaitUsedMap;
+                        releasedMask = beforeReleaseMask & (~afterReleaseMask);
+                        if(releasedMask != 0)
+                        {
+                            neighborNode = (u8)(linkId + 1);
+                            if(s_localOfferMask[linkId] == 0)
+                            {
+                                s_localOfferSeq[linkId]++;
+                            }
+                            s_localOfferMask[linkId] |= releasedMask;
+                            s_localOfferAge[linkId] = 0;
+                            plLog(INF, "FIDBG xfer offer: from=%u to=%u mask=0x%llx seq=%u\r\n",
+                                (unsigned int)get_own_node_id(), (unsigned int)neighborNode,
+                                (unsigned long long)releasedMask,
+                                (unsigned int)s_localOfferSeq[linkId]);
+                            plLog(INF, "FIDBG fair release: link=%u own=%u peer=%u target=%u demand=%u release=%u mask=0x%llx\r\n",
+                                (unsigned int)(linkId + 1), (unsigned int)allocatedTotal,
+                                (unsigned int)peerGrant, (unsigned int)fairTarget,
+                                (unsigned int)totalDemandNum, (unsigned int)number,
+                                (unsigned long long)releasedMask);
+                        }
+                    }
                 }
                 //else: demand is within hysteresis margin, keep current allocation stable
 
                 update_bandDemand_localNodeBase(linkId+1);
             }
-        }
-
-
-        linkId += 1;
-        if(linkId == MAX_NODE_NUM){
-            linkId = 0;
         }
     }
 
@@ -1747,7 +2656,13 @@ u8 search_available_resource(u8 dstNodeId, u8 startPos, u8 number, u8 stride)
     u8  baseIdx;
     BOOL isAvailable;
     u8  myNodeId;
-    u32 resourceMap;
+    u64 resourceMap;
+    u64 peerOfferAll = rg_peer_offer_all_mask();
+    u64 localOfferAll = rg_local_offer_all_mask();
+    u64 remoteOfferAll = rg_remote_offer_all_mask();
+    u32 directKnownMap = rg_direct_known_map();
+    u8  pass;
+    u8  passCount;
 
     //assert((startPos < resourceUnitNum) && (number > 0));
     if((startPos >= resourceUnitNum) || (number == 0)){
@@ -1765,10 +2680,22 @@ u8 search_available_resource(u8 dstNodeId, u8 startPos, u8 number, u8 stride)
     if(stride == 0){
         stride = 1;
     }
+    passCount = (peerOfferAll != 0) ? 2 : 1;
 
     //search each resource unit and judge whether it's available for local node
+    for(pass = 0; pass < passCount; pass++){
     for(i = 0; i < resourceUnitNum; i++){
         resourceIdx = (u8)(((u16)baseIdx + (u16)i * stride) % resourceUnitNum);
+        if((pass == 0) && (peerOfferAll != 0) &&
+           ((peerOfferAll & (1ULL << resourceIdx)) == 0)){
+            continue;
+        }
+        if((localOfferAll & (1ULL << resourceIdx)) != 0){
+            continue;
+        }
+        if((remoteOfferAll & (1ULL << resourceIdx)) != 0){
+            continue;
+        }
         pResourceAllocateStatus = &resourceAllocateTable[resourceIdx];
 
         /* never re-select an RU already granted/pre-granted to myself: it is
@@ -1787,9 +2714,21 @@ u8 search_available_resource(u8 dstNodeId, u8 startPos, u8 number, u8 stride)
         isAvailable = isAvailable || (pResourceAllocateStatus->busy == 0);
 #else
         isAvailable = ((pResourceAllocateStatus->busy == 0) &&
-                       (pResourceAllocateStatus->twoHopNodeMap == 0)) ||
+                       ((pResourceAllocateStatus->twoHopNodeMap &
+                         (~directKnownMap)) == 0)) ||
                       isExposedResourceReusable(resourceIdx,dstNodeId);
 #endif  
+#if NW_RG_AM_UM_ADAPT
+        /* The normal (non-gap) allocation path must honor the same peer
+           feedback reserve as rg_ru_is_available().  Otherwise a sender with
+           an AM window allocates its own data RUs on the four slots reserved
+           for the receiver's feedback, and the receiver can never place its
+           extra feedback opportunities at the planned grid positions. */
+        if(rg_peer_fb_reserve_active && (!rg_alloc_for_feedback) &&
+           rg_is_peer_fb_reserved_ru(resourceIdx)){
+            isAvailable = FALSE;
+        }
+#endif
 #if (FIDBG_NODE2_MIN_TX_RU > 0)
         /* master: leave the slave's reserved TX RUs free */
         if((myNodeId == 1) && (dstNodeId == 2) &&
@@ -1798,7 +2737,7 @@ u8 search_available_resource(u8 dstNodeId, u8 startPos, u8 number, u8 stride)
         }
 #endif
         if(isAvailable){
-            resourceMap = resourceMap | (1UL << resourceIdx);
+            resourceMap = resourceMap | (1ULL << resourceIdx);
 
             //update FI resource status
             frameResourceInfos.resourceUnitStatus[resourceIdx].busy    = 1;
@@ -1818,8 +2757,12 @@ u8 search_available_resource(u8 dstNodeId, u8 startPos, u8 number, u8 stride)
             if(preAllocatedNum == number){
                 break;
             }
-        } 
+        }
 
+    }
+    if(preAllocatedNum == number){
+        break;
+    }
     }
 
     //update band alloation information of local node
@@ -1827,8 +2770,9 @@ u8 search_available_resource(u8 dstNodeId, u8 startPos, u8 number, u8 stride)
     pBandInfosOfLink->waitingForGrantResourceUnitNum += preAllocatedNum;
     pBandInfosOfLink->resourceOfWaitUsedMap          |= resourceMap;
 
-    plLog(INF, "FIDBG search: dst=%d want=%d got=%d map=0x%lx\r\n",
-        dstNodeId, number, preAllocatedNum, resourceMap);
+    plLog(INF, "FIDBG search: dst=%d want=%d got=%d map=0x%llx peer=0x%llx local=0x%llx remote=0x%llx direct=0x%x\r\n",
+        dstNodeId, number, preAllocatedNum, resourceMap,
+        peerOfferAll, localOfferAll, remoteOfferAll, directKnownMap);
 
     if(pBandInfosOfLink->waitingForGrantResourceUnitNum > 0 || pBandInfosOfLink-> grantedResourceUnitNum > 0){
         bandInfosOfLocalNode.ptpLinkValidMap |= (1UL << (dstNodeId-1));
@@ -1859,20 +2803,23 @@ static void release_resource_with_jitter(u8 dstNodeId, u8 number)
     u8 releasedNum;
     bandInfosOfLink_t *        pBandInfosOfLink;
     resourceAllocateStatus_t * pResourceAllocateStatus;
-    u32 *                      pResourceMap;
+    bandDemandInfos_t *        pBandDemandInfos;
+    u64 *                      pResourceMap;
 
     pBandInfosOfLink = &bandInfosOfLocalNode.bandInfosOfLink[dstNodeId-1];
+    pBandDemandInfos = &get_local_node_infos()->dataSfDemand[dstNodeId - 1];
     releasedNum = 0;
 
     //step 1: cancel waiting (pre-allocated) resources first
     pResourceMap = &pBandInfosOfLink->resourceOfWaitUsedMap;
     for(i = 0; (i < resourceUnitNum) && (releasedNum < number); i++){
-        if((*pResourceMap & (1UL << i)) > 0){
+        if((*pResourceMap & (1ULL << i)) > 0){
             pResourceAllocateStatus = &resourceAllocateTable[i];
 
             //clear from waiting map
-            *pResourceMap &= ~(1UL << i);
+            *pResourceMap &= ~(1ULL << i);
             pBandInfosOfLink->waitingForGrantResourceUnitNum -= 1;
+            pBandDemandInfos->fbRuMask &= ~(1ULL << i);
 
             //update FI resource status
             frameResourceInfos.resourceUnitStatus[i].busy    = 0;
@@ -1918,8 +2865,10 @@ void release_granted_resource(u8 dstNodeId,u8 number)
     int hasDeletedNum;
     bandInfosOfLink_t        * pBandInfosOfLink;
     resourceAllocateStatus_t * pResourceAllocateStatus;
-    u32  resourceOfUsedMap;     
+    bandDemandInfos_t        * pBandDemandInfos;
+    u64  resourceOfUsedMap;     
     pBandInfosOfLink = &bandInfosOfLocalNode.bandInfosOfLink[dstNodeId-1]; 
+    pBandDemandInfos = &get_local_node_infos()->dataSfDemand[dstNodeId - 1];
     resourceOfUsedMap= pBandInfosOfLink->resourceOfUsedMap;
 
     //
@@ -1932,10 +2881,11 @@ void release_granted_resource(u8 dstNodeId,u8 number)
     for(i = 0; i < resourceUnitNum; i++){
          pResourceAllocateStatus = &resourceAllocateTable[i];
 
-        if((resourceOfUsedMap & (1UL << i)) > 0){
+        if((resourceOfUsedMap & (1ULL << i)) > 0){
             //release this resource
-            pBandInfosOfLink->resourceOfUsedMap &= (~(1UL << i));
+            pBandInfosOfLink->resourceOfUsedMap &= (~(1ULL << i));
             pBandInfosOfLink->grantedResourceUnitNum -= 1;
+            pBandDemandInfos->fbRuMask &= ~(1ULL << i);
 
             //update FI resource status
             frameResourceInfos.resourceUnitStatus[i].busy    = 0;
@@ -2097,7 +3047,8 @@ static void schedule_fi_control_sf(void)
        ARQ-only cell: the normal second cell plus the spare SF1 cells that
        exist when max_node_cnt=2.  The FI is only sent on the ctrlKind=1 cell;
        the ARQ-only cells are flagged to MAC by ctrlKind. */
-    if(rg_any_feedback_active()){
+    if(rg_any_feedback_active() ||
+       ((max_node_cnt == 2) && (!rg_peer_fb_reserve_active))){
         u8 armedCnt = 1; /* FI counts as one */
         for(k = 0; (k < NW_RG_ALLOC_PERIOD_FRAMES) &&
                     (armedCnt < (u8)NW_RG_FB_CTRL_CELLS); k++){
@@ -2108,7 +3059,9 @@ static void schedule_fi_control_sf(void)
             }
             if((pSf->action == SF_TX_DATA) && (pSf->nodeId == 0xff)){
                 pSf->action = SF_TX_CTRL_DATA;
-                if(pSf->ctrlKind != 3){
+                if((pSf->ctrlKind != 3) ||
+                   ((max_node_cnt == 2) && (!rg_any_feedback_active()) &&
+                    (!rg_peer_fb_reserve_active))){
                     pSf->ctrlKind = 2;
                 }
                 armedCnt++;
@@ -2137,6 +3090,34 @@ static void schedule_fi_control_sf(void)
     ctrl_msg_t * pSduBody;
     u32 status;
     frameResourceInfos_t fi;
+    u8 peerIdx;
+
+    /* Bounded lifetime for each per-neighbour offer/commit entry. */
+    for(peerIdx = 0; peerIdx < MAX_NODE_NUM; peerIdx++)
+    {
+        if(s_localOfferMask[peerIdx] != 0)
+        {
+            if(s_localOfferAge[peerIdx] < 0xFF)
+            {
+                s_localOfferAge[peerIdx]++;
+            }
+            if(s_localOfferAge[peerIdx] >= (u8)NW_RG_XFER_TTL_PERIODS)
+            {
+                s_localOfferMask[peerIdx] = 0;
+            }
+        }
+        if(s_localCommitMask[peerIdx] != 0)
+        {
+            if(s_localCommitAge[peerIdx] < 0xFF)
+            {
+                s_localCommitAge[peerIdx]++;
+            }
+            if(s_localCommitAge[peerIdx] >= (u8)NW_RG_XFER_TTL_PERIODS)
+            {
+                s_localCommitMask[peerIdx] = 0;
+            }
+        }
+    }
 
     /* !step 1: make frame information message */
 
@@ -2150,11 +3131,206 @@ static void schedule_fi_control_sf(void)
     pSduBody->msg_type = NW_BANDWIDTH_FI;
     memcpy(&fi,&frameResourceInfos,sizeof(fi));
 
+#if NW_RG_CENTRAL_SCHED
+    fi.centralMode = rg_central_active() ? 1 : 0;
+    fi.centralMaster = s_centralCoordinatorId;
+    fi.centralRelay = (get_own_node_id() == s_centralCoordinatorId) ? 0 : 1;
+    fi.centralParent = rg_central_parent_node();
+    fi.centralEpoch = 0;
+    fi.centralGrantValid = 0;
+    fi.centralHold = 0;
+    fi.centralGrantLinkCount = 0;
+    memset(fi.centralGrantLinkId, 0, sizeof(fi.centralGrantLinkId));
+    memset(fi.centralGrantLinkMask, 0, sizeof(fi.centralGrantLinkMask));
+    if(rg_central_active())
+    {
+        const u64 (*pMasks)[NW_RG_CENTRAL_MAX_NODES] = NULL;
+        u8 useFilter = (get_own_node_id() != s_centralCoordinatorId) ? 1 : 0;
+        u8 count = 0;
+
+        if(s_centralPendingValid)
+        {
+            fi.centralEpoch = s_centralPendingEpoch;
+            fi.centralGrantValid = 1;
+            fi.centralHold = s_centralPendingHold;
+            pMasks = s_centralPending;
+        }
+        else if(s_centralAppliedValid)
+        {
+            fi.centralEpoch = s_centralAppliedEpoch;
+            fi.centralGrantValid = 1;
+            fi.centralHold = 0;
+            pMasks = s_centralApplied;
+        }
+        if(pMasks != NULL)
+        {
+            u32 relayFilter = s_centralDescendantMap;
+            if(useFilter && (get_own_node_id() >= 1))
+            {
+                /* The child needs its parent's TX row to build its RX
+                 * schedule; include our own row in addition to descendants. */
+                relayFilter |= (1UL << (get_own_node_id() - 1U));
+            }
+            count = rg_central_pack_grant(&fi, pMasks, useFilter,
+                                          relayFilter);
+        }
+        if(useFilter &&
+           ((s_centralDescendantMap == 0) ||
+            (!s_centralPendingValid && !s_centralAppliedValid)))
+        {
+            fi.centralGrantValid = 0;
+            fi.centralEpoch = 0;
+            fi.centralHold = 0;
+            fi.centralGrantLinkCount = 0;
+        }
+    }
+#endif
+
     //fill 2-hop bitmap: for each RU, broadcast the set of 1-hop neighbors we heard occupying it
     {
         int idx;
         for(idx = 0; idx < resourceUnitNum; idx++){
             fi.twoHopBitmap[idx] = resourceAllocateTable[idx].reportFiNodeMap;
+        }
+    }
+    /* Demand snapshot for one-hop neighbours.  This is intentionally only a
+     * report; allocation logic is unchanged in this first stage. */
+    {
+        u32 oneHop = get_neighbour_list()->nListFor1HopMap;
+        u8 i;
+        fi.demandReportMap = 0;
+        fi.demandSeq = ++s_fiDemandSeq;
+        memset(fi.demandFbInfo, 0, sizeof(fi.demandFbInfo));
+        for(i = 0; i < MAX_NODE_NUM; i++)
+        {
+            fi.demandBytes[i] = 0;
+            fi.demandRu[i] = 0;
+            fi.demandAge[i] = 0;
+            if(oneHop & (1UL << i))
+            {
+                bandDemandInfos_t* pDemand = &(get_local_node_infos()->dataSfDemand[i]);
+                u32 pending = pDemand->tatalDemandDataByteNum;
+                fi.demandBytes[i] = (pending > 0xFFFFU) ? 0xFFFFU : (u16)pending;
+                fi.demandRu[i] = pDemand->totalDemandDataSfNum;
+                if(i < NW_RG_CENTRAL_MAX_NODES)
+                {
+                    fi.demandFbInfo[i] =
+                        rg_central_fb_pack(pDemand->fbRuNeed,
+                                           pDemand->peerFbRuNeed);
+                }
+                fi.demandAge[i] = pDemand->demandAge;
+                /* Only an actually active destination belongs in the active
+                 * flow report.  Marking every one-hop neighbour made the
+                 * active-flow count over-count idle destinations. */
+                if(pending >= NW_RG_FAIR_MIN_FLOW_BYTES)
+                {
+                    fi.demandReportMap |= (1UL << i);
+                }
+            }
+        }
+    }
+#if NW_RG_CENTRAL_SCHED
+    /* Forward the demand snapshots we know to the rest of the control tree.
+     * A chain node (node2) thus carries node3's demand to the master; the
+     * master can allocate node3's outgoing links without hearing node3. */
+    {
+        u8 myId = get_own_node_id();
+        u8 i;
+        u8 slot = 0;
+        u8 d;
+
+        fi.relayDemandCount = 0;
+        memset(fi.relayDemandLinkId, 0, sizeof(fi.relayDemandLinkId));
+        memset(fi.relayDemandSeq, 0, sizeof(fi.relayDemandSeq));
+        memset(fi.relayDemandBytes, 0, sizeof(fi.relayDemandBytes));
+        memset(fi.relayDemandRu, 0, sizeof(fi.relayDemandRu));
+        memset(fi.relayDemandFbInfo, 0, sizeof(fi.relayDemandFbInfo));
+        memset(fi.relayDemandAge, 0, sizeof(fi.relayDemandAge));
+        for(i = 0; (i < NW_RG_CENTRAL_MAX_NODES) &&
+                    (slot < NW_RG_CENTRAL_RELAY_ENTRY_MAX); i++)
+        {
+            if((i == (u8)(myId - 1)) ||
+               (!s_neighborDemandInfo[i].valid) ||
+               ((s_centralDescendantMap & (1UL << i)) == 0))
+            {
+                continue;
+            }
+            for(d = 0; (d < NW_RG_CENTRAL_MAX_NODES) &&
+                        (slot < NW_RG_CENTRAL_RELAY_ENTRY_MAX); d++)
+            {
+                if((s_neighborDemandInfo[i].reportMap & (1UL << d)) == 0)
+                {
+                    continue;
+                }
+                fi.relayDemandLinkId[slot] =
+                    rg_central_link_id((u8)(i + 1U), (u8)(d + 1U));
+                fi.relayDemandSeq[slot] = s_neighborDemandInfo[i].seq;
+                fi.relayDemandBytes[slot] = s_neighborDemandInfo[i].bytes[d];
+                fi.relayDemandRu[slot] = s_neighborDemandInfo[i].ru[d];
+                fi.relayDemandFbInfo[slot] =
+                    rg_central_fb_pack(s_neighborDemandInfo[i].fbRu[d],
+                                       s_neighborDemandInfo[i].peerFb[d]);
+                fi.relayDemandAge[slot] = s_neighborDemandInfo[i].age[d];
+                slot++;
+            }
+        }
+        fi.relayDemandCount = slot;
+    }
+#endif
+    /* Minimal FI-level release/claim notice: advertise RUs already released
+     * by this node and report which offered RUs we have claimed. */
+    {
+        u64 ownedMask = 0;
+        u8 li;
+        u8 slot;
+
+        memset(fi.releaseOfferMask, 0, sizeof(fi.releaseOfferMask));
+        memset(fi.releaseOfferTo, 0, sizeof(fi.releaseOfferTo));
+        memset(fi.releaseOfferSeq, 0, sizeof(fi.releaseOfferSeq));
+        memset(fi.claimMask, 0, sizeof(fi.claimMask));
+        memset(fi.claimPeer, 0, sizeof(fi.claimPeer));
+        memset(fi.claimSeq, 0, sizeof(fi.claimSeq));
+        memset(fi.commitMask, 0, sizeof(fi.commitMask));
+        memset(fi.commitTo, 0, sizeof(fi.commitTo));
+        memset(fi.commitSeq, 0, sizeof(fi.commitSeq));
+        for(li = 0; li < MAX_NODE_NUM; li++)
+        {
+            ownedMask |= bandInfosOfLocalNode.bandInfosOfLink[li].resourceOfUsedMap;
+            ownedMask |= bandInfosOfLocalNode.bandInfosOfLink[li].resourceOfWaitUsedMap;
+        }
+        slot = 0;
+        for(li = 0; (li < MAX_NODE_NUM) && (slot < NW_RG_XFER_MAX_PEERS); li++)
+        {
+            if(s_localOfferMask[li] != 0)
+            {
+                fi.releaseOfferMask[slot] = s_localOfferMask[li];
+                fi.releaseOfferTo[slot] = (u8)(li + 1);
+                fi.releaseOfferSeq[slot] = s_localOfferSeq[li];
+                slot++;
+            }
+        }
+        slot = 0;
+        for(li = 0; (li < MAX_NODE_NUM) && (slot < NW_RG_XFER_MAX_PEERS); li++)
+        {
+            u64 claim = s_peerOfferMask[li] & ownedMask;
+            if(claim != 0)
+            {
+                fi.claimMask[slot] = claim;
+                fi.claimPeer[slot] = (u8)(li + 1);
+                fi.claimSeq[slot] = s_peerOfferSeq[li];
+                slot++;
+            }
+        }
+        slot = 0;
+        for(li = 0; (li < MAX_NODE_NUM) && (slot < NW_RG_XFER_MAX_PEERS); li++)
+        {
+            if(s_localCommitMask[li] != 0)
+            {
+                fi.commitMask[slot] = s_localCommitMask[li];
+                fi.commitTo[slot] = (u8)(li + 1);
+                fi.commitSeq[slot] = s_localCommitSeq[li];
+                slot++;
+            }
         }
     }
     memcpy(pSduBody->msgbody,&fi,sizeof(fi));
@@ -2249,7 +3425,7 @@ void init_resourceAllocateTable()
 
                 pBandInfosOfLink = &bandInfosOfLocalNode.bandInfosOfLink[linkId];
                 //judge whether it is a granted resource
-                if((pBandInfosOfLink->resourceOfUsedMap & (1UL << i)) > 0){
+                if((pBandInfosOfLink->resourceOfUsedMap & (1ULL << i)) > 0){
                     //it's a granted resource,update resourceAllocateTable
                     pResourceAllocateStatus->busy = 2;
                     pResourceAllocateStatus->newFlag = 1;
@@ -2257,7 +3433,7 @@ void init_resourceAllocateTable()
                     pResourceAllocateStatus->nodeIdFromDstFi = 0;
                     pResourceAllocateStatus->reportFiNodeMap |= (1UL << (myNodeId-1));
                     //grantedNum += 1;
-                }else if((pBandInfosOfLink->resourceOfWaitUsedMap & (1UL << i)) > 0){
+                }else if((pBandInfosOfLink->resourceOfWaitUsedMap & (1ULL << i)) > 0){
                     //it's a pre-granted resource,update resourceAllocateTable
                     pResourceAllocateStatus->busy = 1;
                     pResourceAllocateStatus->newFlag = 1;
@@ -2473,7 +3649,7 @@ BOOL isAllocatedResource(u8 resourceIdx, u8 *pLinkId)
         //ptp link is exist 
         if((ptpLinkValidMap & (1UL << i)) > 0){
             pBandInfosOfLink = &bandInfosOfLocalNode.bandInfosOfLink[i];
-            if((pBandInfosOfLink->resourceOfUsedMap & (1UL << resourceIdx)) > 0){
+            if((pBandInfosOfLink->resourceOfUsedMap & (1ULL << resourceIdx)) > 0){
                 judgeResult = TRUE;
                 *pLinkId     = i+1;
                 break;
@@ -2511,7 +3687,7 @@ BOOL isPreAllocatedResource(u8 resourceIdx,u8 *pLinkId)
         //ptp link is exist 
         if((ptpLinkValidMap & (1UL << i)) > 0){
             pBandInfosOfLink = &bandInfosOfLocalNode.bandInfosOfLink[i];
-            if((pBandInfosOfLink->resourceOfWaitUsedMap & (1UL << resourceIdx)) > 0){
+            if((pBandInfosOfLink->resourceOfWaitUsedMap & (1ULL << resourceIdx)) > 0){
                 judgeResult = TRUE;
                 *pLinkId     = i+1;
                 break;
@@ -2708,6 +3884,98 @@ void init_tx_rx_sf_schdl(u8 sf0Num, u8 controlSubFrameNum,u8 maxNodeNum)
   * @note   
   ****************************************************************************************
   */
+/* SF structure for one resource unit: a 1-SF RU must use SINGLE.
+ * FIRST/LAST/MIDDLE only describe the subframes of a multi-SF RU. */
+static u8 rg_ru_sf_type(u8 numOfSubFrame, u8 subFrameIdx)
+{
+    if(numOfSubFrame == 1U)
+    {
+        return PHY_SF_TYPE_OF_SINGLE;
+    }
+    if(subFrameIdx == 0U)
+    {
+        return PHY_SF_TYPE_OF_FIRST;
+    }
+    if(subFrameIdx == (u8)(numOfSubFrame - 1U))
+    {
+        return PHY_SF_TYPE_OF_LAST;
+    }
+    return PHY_SF_TYPE_OF_MIDDLE;
+}
+
+#if (NUMBER_SUBFRAME_PER_RESOURCEUNIT == 1)
+/* A 1-SF RU still carries an independent per-SF TB, but FIRST/MIDDLE/LAST
+ * describe the physical AGC/guard-period structure, not the TB grouping.
+ * Contiguous 1-SF RUs granted to the same link and in the same direction are
+ * one physical run: the first SF needs AGC (FIRST), the middle SFs need no
+ * GP/AGC (MIDDLE), and the last SF carries the trailing GPs (LAST).  Grouping
+ * happens after the complete data schedule has been built, so runs never
+ * cross a beacon/control SF and an unallocated/different-link SF breaks the
+ * run.  This restores the AGC/GP amortisation lost when every 1-SF RU was
+ * forced to PHY_SF_TYPE_OF_SINGLE. */
+static void rg_apply_data_run_sf_types(void)
+{
+    sf_schdl_t (*sfSchdlPtr)[10] = &(get_local_node_infos()->sfAssignMap[0]);
+    localNodeInfos_t *pLocal = get_local_node_infos();
+    u8 dataStart = (u8)(NW_MESH_SF0_NUM + pLocal->ctrlSfConf + 1U);
+    u8 rf;
+    u8 s;
+    u8 end;
+    u8 action;
+    u8 peer;
+
+    if(dataStart >= 10U)
+    {
+        return;
+    }
+
+    for(rf = 0; rf < 32U; rf++)
+    {
+        s = dataStart;
+        while(s < 10U)
+        {
+            sf_schdl_t *p = &sfSchdlPtr[rf][s];
+
+            if(((p->action != SF_TX_DATA) && (p->action != SF_RX_DATA)) ||
+               (p->nodeId == 0U) || (p->nodeId == 0xFFU))
+            {
+                s++;
+                continue;
+            }
+
+            action = p->action;
+            peer = p->nodeId;
+            end = s;
+            while((u8)(end + 1U) < 10U)
+            {
+                sf_schdl_t *q = &sfSchdlPtr[rf][(u8)(end + 1U)];
+                if((q->action != action) || (q->nodeId != peer))
+                {
+                    break;
+                }
+                end++;
+            }
+
+            if(end == s)
+            {
+                p->sfType = PHY_SF_TYPE_OF_SINGLE;
+            }
+            else
+            {
+                u8 mid;
+                sfSchdlPtr[rf][s].sfType = PHY_SF_TYPE_OF_FIRST;
+                for(mid = (u8)(s + 1U); mid < end; mid++)
+                {
+                    sfSchdlPtr[rf][mid].sfType = PHY_SF_TYPE_OF_MIDDLE;
+                }
+                sfSchdlPtr[rf][end].sfType = PHY_SF_TYPE_OF_LAST;
+            }
+            s = (u8)(end + 1U);
+        }
+    }
+}
+#endif
+
 void update_tx_rx_sf_schdl()
 {
     u8 i;
@@ -2779,7 +4047,7 @@ void update_tx_rx_sf_schdl()
                         if(srcNodeId == myNodeId){     //my resource, tx
                             sfSchdlPtr[curFrameNum][curSubFrameNum].action = SF_TX_DATA; 
                             sfSchdlPtr[curFrameNum][curSubFrameNum].nodeId = dstNodeId;
-                            sfSchdlPtr[curFrameNum][curSubFrameNum].sfType = ((subFrameIdx == 0)?PHY_SF_TYPE_OF_FIRST:((subFrameIdx == numOfSubFrame-1)? PHY_SF_TYPE_OF_LAST:PHY_SF_TYPE_OF_MIDDLE));
+                            sfSchdlPtr[curFrameNum][curSubFrameNum].sfType = rg_ru_sf_type(numOfSubFrame, subFrameIdx);
                             
                             //****************undertermined******************
                             sfSchdlPtr[curFrameNum][curSubFrameNum].mcs    = 6;
@@ -2787,7 +4055,7 @@ void update_tx_rx_sf_schdl()
                         }else if(dstNodeId == myNodeId){
                             sfSchdlPtr[curFrameNum][curSubFrameNum].action = SF_RX_DATA;
                             sfSchdlPtr[curFrameNum][curSubFrameNum].nodeId = srcNodeId;
-                            sfSchdlPtr[curFrameNum][curSubFrameNum].sfType = ((subFrameIdx == 0)?PHY_SF_TYPE_OF_FIRST:((subFrameIdx == numOfSubFrame-1)? PHY_SF_TYPE_OF_LAST:PHY_SF_TYPE_OF_MIDDLE));
+                            sfSchdlPtr[curFrameNum][curSubFrameNum].sfType = rg_ru_sf_type(numOfSubFrame, subFrameIdx);
                             sfSchdlPtr[curFrameNum][curSubFrameNum].mcs    = 6;
                         }else{
                             sfSchdlPtr[curFrameNum][curSubFrameNum].action = SF_NO_ACTION;
@@ -2813,6 +4081,10 @@ void update_tx_rx_sf_schdl()
         }
 
     }
+
+#if (NUMBER_SUBFRAME_PER_RESOURCEUNIT == 1)
+    rg_apply_data_run_sf_types();
+#endif
 }
 
 #ifdef DYNAMIC_SF_ALLOC
@@ -2856,7 +4128,7 @@ static void nw_resource_grant_update_demand(void)
     bandDemandInfos_t *pBandDemandInfos;
     u8  i;
     u8  mcs;
-    u32 byteNumOf2Sf;
+    u32 byteNumOf1Sf;
     u32 ruCnt;
     u8  need;
 #if NW_RG_AM_UM_ADAPT
@@ -2869,6 +4141,7 @@ static void nw_resource_grant_update_demand(void)
 
 #if NW_RG_AM_UM_ADAPT
     rg_peer_fb_reserve_active = 0;
+    rg_peer_fb_exact_mask = 0;
 #endif
 
     for(i = 0; i < MAX_NODE_NUM; i++)
@@ -2929,6 +4202,31 @@ static void nw_resource_grant_update_demand(void)
         if(peerFbNeed > 0)
         {
             rg_peer_fb_reserve_active = 1;
+            /* With two nodes and one SF1 control subframe per frame, the peer's
+               20 ms control grid is the complement of this node's grid.  The
+               extra 4 positions needed for a 10 ms grid are therefore exactly
+               this node's own 4 grid positions.  Reserve those 4 RUs only;
+               the generic stride mask below would additionally block the 4
+               control-grid midpoints and waste 4 data RUs per period. */
+            if((max_node_cnt == 2) && (get_local_node_infos()->ctrlSfConf == 0) &&
+               (peerFbNeed == 4))
+            {
+                u64 ownCtrl = rg_ctrl_cell_mask();
+                u8 ownCnt = 0;
+                u8 b;
+
+                for(b = 0; b < resourceUnitNum; b++)
+                {
+                    if(ownCtrl & (1ULL << b))
+                    {
+                        ownCnt++;
+                    }
+                }
+                if(ownCnt == 4)
+                {
+                    rg_peer_fb_exact_mask = ownCtrl;
+                }
+            }
         }
 #endif
         /* consumed once per allocation period; a fresh MAC report refreshes it */
@@ -2937,12 +4235,12 @@ static void nw_resource_grant_update_demand(void)
         /* 2. data RU demand: AM new/retx + UM, ARQ feedback excluded */
         //mcs = 6;
         mcs = nw_rg_link_alloc_mcs((u8)(i + 1));
-        byteNumOf2Sf = nw_sf_get_byte_num_of_2sfs(mcs);
-        if(byteNumOf2Sf == 0)
+        byteNumOf1Sf = nw_sf_get_byte_num_of_1sf(mcs);
+        if(byteNumOf1Sf == 0)
         {
-            byteNumOf2Sf = 1;
+            byteNumOf1Sf = 1;
         }
-        ruCnt = (pBandDemandInfos->tatalDemandDataByteNum + byteNumOf2Sf - 1) / byteNumOf2Sf;
+        ruCnt = (pBandDemandInfos->tatalDemandDataByteNum + byteNumOf1Sf - 1) / byteNumOf1Sf;
         need = (ruCnt > 255) ? 255 : (u8)ruCnt;
 
 #if NW_RG_AM_UM_ADAPT
@@ -2985,8 +4283,484 @@ static void nw_resource_grant_update_demand(void)
             pBandDemandInfos->peerFbRuNeed, need,
             pBandDemandInfos->has_retx_cnt, pBandDemandInfos->amWinUsed);
 
+        /* Protect AM/ARQ links from fast-lane surplus reclaim for a while.
+         * A single feedback report means the link is carrying control-plane
+         * value that data-RU utilization alone does not show. */
+        if((pBandDemandInfos->amActive != 0) ||
+           (pBandDemandInfos->fbHoldCnt != 0) ||
+           (pBandDemandInfos->fbRuNeed != 0) ||
+           (pBandDemandInfos->peerFbRuNeed != 0) ||
+           (pBandDemandInfos->amWinUsed != 0) ||
+           (pBandDemandInfos->has_retx_cnt != 0))
+        {
+            pBandDemandInfos->amGuardCnt = (u8)NW_RG_FAST_LANE_GUARD_PERIODS;
+        }
+        else if(pBandDemandInfos->amGuardCnt > 0)
+        {
+            pBandDemandInfos->amGuardCnt--;
+        }
+
+        if(pBandDemandInfos->tatalDemandDataByteNum > 0)
+        {
+            if(pBandDemandInfos->demandAge < 0xFFFFU)
+            {
+                pBandDemandInfos->demandAge++;
+            }
+        }
+        else
+        {
+            pBandDemandInfos->demandAge = 0;
+        }
+
     }
 }
+
+#if NW_RG_CENTRAL_SCHED
+/* -------------------------------------------------------------------------
+ * Central scheduling domain (one-hop master prototype)
+ * ------------------------------------------------------------------------- */
+
+static u8 rg_central_popcount64(u64 v)
+{
+    u8 n = 0;
+    while(v != 0)
+    {
+        if(v & 1ULL)
+        {
+            n++;
+        }
+        v >>= 1;
+    }
+    return n;
+}
+
+/* Apply the grant computed/received in the previous period. */
+static void rg_central_apply_pending(void)
+{
+    u8 myId = get_own_node_id();
+    u8 d;
+    u8 i;
+    u32 oneHopMap;
+    bandInfosOfLink_t *pLink;
+
+    if(s_centralPendingValid)
+    {
+        if(s_centralPendingHold > 0)
+        {
+            s_centralPendingHold--;
+        }
+        if(s_centralPendingHold == 0)
+        {
+            memcpy(s_centralApplied, s_centralPending, sizeof(s_centralApplied));
+            s_centralAppliedEpoch = s_centralPendingEpoch;
+            s_centralAppliedValid = 1;
+            s_centralPendingValid = 0;
+            s_centralCooldown = 1;
+        }
+    }
+    else if(s_centralCooldown > 0)
+    {
+        s_centralCooldown--;
+    }
+
+    if((myId == 0) || (myId > NW_RG_CENTRAL_MAX_NODES))
+    {
+        return;
+    }
+
+    oneHopMap = get_neighbour_list()->nListFor1HopMap;
+    bandInfosOfLocalNode.ptpLinkValidMap = oneHopMap & (~(1UL << (myId - 1)));
+    for(i = 0; i < MAX_NODE_NUM; i++)
+    {
+        pLink = &bandInfosOfLocalNode.bandInfosOfLink[i];
+        pLink->dstNodeId = (u8)(i + 1);
+        pLink->resourceOfUsedMap = 0;
+        pLink->resourceOfWaitUsedMap = 0;
+        pLink->grantedResourceUnitNum = 0;
+        pLink->waitingForGrantResourceUnitNum = 0;
+    }
+
+    for(d = 0; d < NW_RG_CENTRAL_MAX_NODES; d++)
+    {
+        u64 mask;
+        if(d == (u8)(myId - 1))
+        {
+            continue;
+        }
+        mask = s_centralApplied[myId - 1][d];
+        pLink = &bandInfosOfLocalNode.bandInfosOfLink[d];
+        pLink->dstNodeId = (u8)(d + 1);
+        pLink->resourceOfUsedMap = mask;
+        pLink->grantedResourceUnitNum = rg_central_popcount64(mask);
+        if(mask != 0)
+        {
+            bandInfosOfLocalNode.ptpLinkValidMap |= (1UL << d);
+        }
+    }
+
+    init_frameInformation();
+    /* Central plans must also populate the legacy resourceUnitStatus table
+     * that update_tx_rx_sf_schdl() consumes.  Otherwise only our own TX rows
+     * survive init_frameInformation(), and a receiver never opens RX windows
+     * for the master's centrally granted RUs. */
+    {
+        u8 tx;
+        for(tx = 0; tx < NW_RG_CENTRAL_MAX_NODES; tx++)
+        {
+            u8 dst;
+            for(dst = 0; dst < NW_RG_CENTRAL_MAX_NODES; dst++)
+            {
+                u64 ruMask = s_centralApplied[tx][dst];
+                u8 ru;
+                if((tx == dst) || (ruMask == 0))
+                {
+                    continue;
+                }
+                for(ru = 0; (ru < resourceUnitNum) && (ru < MAX_RESOURCE_UNIT_NUM); ru++)
+                {
+                    if((ruMask & (1ULL << ru)) != 0)
+                    {
+                        frameResourceInfos.resourceUnitStatus[ru].busy = 2;
+                        frameResourceInfos.resourceUnitStatus[ru].ptpFlag = 0;
+                        frameResourceInfos.resourceUnitStatus[ru].srcNodeId = (u8)(tx + 1U);
+                        frameResourceInfos.resourceUnitStatus[ru].dstNodeId = (u8)(dst + 1U);
+                    }
+                }
+            }
+        }
+    }
+    for(d = 0; d < MAX_NODE_NUM; d++)
+    {
+        update_bandDemand_localNodeBase((u8)(d + 1));
+    }
+    plLog(INF, "FIDBG central apply: node=%u epoch=%u valid=%u maps=%llx/%llx/%llx\r\n",
+        (unsigned int)myId, (unsigned int)s_centralAppliedEpoch,
+        (unsigned int)s_centralAppliedValid,
+        (unsigned long long)s_centralApplied[myId - 1][0],
+        (unsigned long long)s_centralApplied[myId - 1][1],
+        (unsigned long long)s_centralApplied[myId - 1][2]);
+    if(s_centralAppliedValid &&
+       (s_centralLoggedEpoch != s_centralAppliedEpoch))
+    {
+        for(d = 0; d < NW_RG_CENTRAL_MAX_NODES; d++)
+        {
+            if(s_centralApplied[myId - 1][d] != 0)
+            {
+                plLog(INF, "FIDBG central own link: node=%u dst=%u epoch=%u mask=0x%llx\r\n",
+                    (unsigned int)myId, (unsigned int)(d + 1U),
+                    (unsigned int)s_centralAppliedEpoch,
+                    (unsigned long long)s_centralApplied[myId - 1][d]);
+            }
+        }
+        s_centralLoggedEpoch = s_centralAppliedEpoch;
+    }
+}
+
+/* Master computes the complete data-RU plan.  All transmitters share one
+ * disjoint RU pool in this one-hop prototype.  A later step relaxes this to a
+ * conflict graph for hidden-node reuse. */
+static void rg_central_compute_pending(void)
+{
+    u8 myId = get_own_node_id();
+    localNodeInfos_t *pLocal = get_local_node_infos();
+    u32 oneHopMap = get_neighbour_list()->nListFor1HopMap;
+    u8 tx, dst;
+    u8 active = 0;
+    u8 linkCount = 0;
+    u8 need[NW_RG_CENTRAL_MAX_NODES * NW_RG_CENTRAL_MAX_NODES];
+    u8 target[NW_RG_CENTRAL_MAX_NODES * NW_RG_CENTRAL_MAX_NODES];
+    u8 linkTx[NW_RG_CENTRAL_MAX_NODES * NW_RG_CENTRAL_MAX_NODES];
+    u8 linkDst[NW_RG_CENTRAL_MAX_NODES * NW_RG_CENTRAL_MAX_NODES];
+    u8 base;
+    u8 extra;
+    u8 used = 0;
+    u8 remaining;
+    u8 i;
+    u64 freeMask = 0;
+
+    memset(s_centralPending, 0, sizeof(s_centralPending));
+
+    if(myId != s_centralCoordinatorId)
+    {
+        s_centralPendingValid = 0;
+        return;
+    }
+
+    for(tx = 1; tx <= NW_RG_CENTRAL_MAX_NODES; tx++)
+    {
+        for(dst = 1; dst <= NW_RG_CENTRAL_MAX_NODES; dst++)
+        {
+            u16 demandBytes = 0;
+            u8 demandRu = 0;
+            BOOL activeLink = FALSE;
+
+            if((tx == dst) ||
+               (linkCount >= (u8)NW_RG_CENTRAL_MAX_LINKS))
+            {
+                continue;
+            }
+
+            if(tx == myId)
+            {
+                bandDemandInfos_t *pDemand = &pLocal->dataSfDemand[dst - 1];
+                nwNeighborDemandInfo_t *pPeer = &s_neighborDemandInfo[dst - 1];
+                BOOL peerNeedsFb = FALSE;
+                if((oneHopMap & (1UL << (dst - 1))) == 0)
+                {
+                    continue;
+                }
+                if(pPeer->valid &&
+                   ((pPeer->reportMap & (1UL << (myId - 1))) != 0) &&
+                   (pPeer->peerFb[myId - 1] > 0))
+                {
+                    peerNeedsFb = TRUE;
+                }
+                demandBytes = pDemand->tatalDemandDataByteNum;
+                /* totalDemandDataSfNum already includes the feedback floor
+                 * computed by nw_resource_grant_update_demand().  Do not add
+                 * fbRuNeed a second time.  If the peer is not actually an AM
+                 * sender, ignore a leftover feedback floor so a UM-only test
+                 * does not lose data RUs to unused ARQ feedback reservations. */
+                demandRu = pDemand->totalDemandDataSfNum;
+                if(!peerNeedsFb && (pDemand->fbRuNeed > 0) &&
+                   (demandRu >= pDemand->fbRuNeed))
+                {
+                    demandRu = (u8)(demandRu - pDemand->fbRuNeed);
+                }
+                activeLink = (demandBytes >= NW_RG_FAIR_MIN_FLOW_BYTES) ||
+                             ((demandRu != 0) && peerNeedsFb &&
+                              (pDemand->fbRuNeed > 0));
+            }
+            else
+            {
+                nwNeighborDemandInfo_t *pInfo = &s_neighborDemandInfo[tx - 1];
+                BOOL hasReport;
+                BOOL hasFeedback;
+                if(!pInfo->valid)
+                {
+                    continue;
+                }
+                hasReport = ((pInfo->reportMap & (1UL << (dst - 1))) != 0);
+                hasFeedback = (pInfo->fbRu[dst - 1] > 0);
+                if(!hasReport && !hasFeedback)
+                {
+                    continue;
+                }
+                demandBytes = hasReport ? pInfo->bytes[dst - 1] : 0;
+                demandRu = hasReport ? pInfo->ru[dst - 1] : 0;
+                if(hasFeedback && (pInfo->fbRu[dst - 1] > demandRu))
+                {
+                    demandRu = pInfo->fbRu[dst - 1];
+                }
+                activeLink = (demandBytes >= NW_RG_FAIR_MIN_FLOW_BYTES) ||
+                             hasFeedback;
+            }
+
+            if(!activeLink)
+            {
+                continue;
+            }
+            if(demandRu == 0)
+            {
+                demandRu = 1;
+            }
+            need[linkCount] = demandRu;
+            target[linkCount] = 0;
+            linkTx[linkCount] = tx;
+            linkDst[linkCount] = dst;
+            linkCount++;
+            active++;
+        }
+    }
+
+    if(linkCount != 0)
+    {
+        base = (u8)(resourceUnitNum / active);
+        extra = (u8)(resourceUnitNum % active);
+        if(base == 0)
+        {
+            base = 1;
+            extra = 0;
+        }
+        for(i = 0; i < linkCount; i++)
+        {
+            u8 fair = (u8)(base + ((i < extra) ? 1 : 0));
+            u8 take = (need[i] < fair) ? need[i] : fair;
+            target[i] = take;
+            used += take;
+        }
+
+        /* Water-fill: redistribute capacity left by low-demand links. */
+        remaining = (u8)(resourceUnitNum - used);
+        while(remaining != 0)
+        {
+            u8 candidates = 0;
+            u8 give;
+            u8 progressed = 0;
+            for(i = 0; i < linkCount; i++)
+            {
+                if(target[i] < need[i])
+                {
+                    candidates++;
+                }
+            }
+            if(candidates == 0)
+            {
+                break;
+            }
+            give = (u8)(remaining / candidates);
+            if(give == 0)
+            {
+                give = 1;
+            }
+            for(i = 0; i < linkCount; i++)
+            {
+                u8 room;
+                u8 add;
+                if(target[i] >= need[i])
+                {
+                    continue;
+                }
+                room = (u8)(need[i] - target[i]);
+                add = (room < give) ? room : give;
+                if(add > remaining)
+                {
+                    add = remaining;
+                }
+                target[i] += add;
+                remaining -= add;
+                progressed = 1;
+                if(remaining == 0)
+                {
+                    break;
+                }
+            }
+            if(!progressed)
+            {
+                break;
+            }
+        }
+
+        for(i = 0; i < resourceUnitNum; i++)
+        {
+            freeMask |= (1ULL << i);
+        }
+
+        for(i = 0; i < linkCount; i++)
+        {
+            u8 start;
+            u8 stride = 7;
+            u8 got = 0;
+            u8 k;
+            u64 mask = 0;
+
+            if(target[i] == 0)
+            {
+                continue;
+            }
+            start = (u8)(((u16)linkTx[i] * 17U + (u16)linkDst[i] * 7U) %
+                         (u8)resourceUnitNum);
+            for(k = 0; (k < resourceUnitNum) && (got < target[i]); k++)
+            {
+                u8 idx = (u8)(((u16)start + (u16)k * stride) % resourceUnitNum);
+                if((freeMask & (1ULL << idx)) != 0)
+                {
+                    freeMask &= ~(1ULL << idx);
+                    mask |= (1ULL << idx);
+                    got++;
+                }
+            }
+            s_centralPending[linkTx[i] - 1][linkDst[i] - 1] = mask;
+            plLog(INF, "FIDBG central link: tx=%u dst=%u need=%u target=%u mask=0x%llx\r\n",
+                (unsigned int)linkTx[i], (unsigned int)linkDst[i],
+                (unsigned int)need[i], (unsigned int)target[i],
+                (unsigned long long)mask);
+        }
+    }
+
+    s_centralPendingEpoch = ++s_centralEpochSeq;
+    if(s_centralPendingEpoch == 0)
+    {
+        s_centralPendingEpoch = ++s_centralEpochSeq;
+    }
+    s_centralPendingValid = 1;
+    s_centralPendingHold = (max_node_cnt > 1U) ?
+                           (u8)(max_node_cnt - 1U) :
+                           (u8)NW_RG_CENTRAL_HOLD_PERIODS;
+    plLog(INF, "FIDBG central plan: master=%u epoch=%u active=%u hold=%u\r\n",
+        (unsigned int)myId, (unsigned int)s_centralPendingEpoch,
+        (unsigned int)active, (unsigned int)s_centralPendingHold);
+}
+
+static void rg_central_rx_grant(const frameResourceInfos_t* pMsg)
+{
+    u8 myId = get_own_node_id();
+    u8 incomingMaster;
+
+    if((myId == 0) || (pMsg == NULL) || (pMsg->centralMode == 0) ||
+       (pMsg->centralMaster == 0) ||
+       (pMsg->centralMaster > NW_RG_CENTRAL_MAX_NODES) ||
+       (pMsg->centralGrantValid == 0))
+    {
+        return;
+    }
+    incomingMaster = pMsg->centralMaster;
+    if(myId == incomingMaster)
+    {
+        return;
+    }
+    /* Coordinators are superseded only by a higher node id.  This makes the
+     * fixed backup (node2) take over from node1 and prevents an old master's
+     * late plan from stealing the domain back. */
+    if(incomingMaster != s_centralCoordinatorId)
+    {
+        if(incomingMaster < s_centralCoordinatorId)
+        {
+            return;
+        }
+        s_centralCoordinatorId = incomingMaster;
+        s_centralPendingValid = 0;
+        s_centralCooldown = 0;
+        if(s_centralAppliedValid)
+        {
+            s_centralEpochSeq = s_centralAppliedEpoch;
+        }
+        plLog(INF, "FIDBG central coordinator: node=%u from=%u\r\n",
+            (unsigned int)myId, (unsigned int)incomingMaster);
+    }
+
+    if(s_centralPendingValid)
+    {
+        if(pMsg->centralEpoch == s_centralPendingEpoch)
+        {
+            if(pMsg->centralHold > s_centralPendingHold)
+            {
+                s_centralPendingHold = pMsg->centralHold;
+            }
+            return;
+        }
+        /* The master issues a new epoch only after the previous one has
+         * activated (cooldown in the master), so a different epoch while one
+         * is still pending is a duplicate/skewed relay.  Ignore it; the plan is
+         * repeated every period. */
+        return;
+    }
+
+    if(s_centralAppliedValid &&
+       ((s16)(pMsg->centralEpoch - s_centralAppliedEpoch) <= 0))
+    {
+        return;
+    }
+
+    rg_central_unpack_grant(pMsg, s_centralPending);
+    s_centralPendingEpoch = pMsg->centralEpoch;
+    s_centralPendingValid = 1;
+    s_centralPendingHold = pMsg->centralHold;
+    plLog(INF, "FIDBG central grant rx: from=%u epoch=%u hold=%u relay=%u\r\n",
+        (unsigned int)pMsg->nodeIdOfFI, (unsigned int)pMsg->centralEpoch,
+        (unsigned int)pMsg->centralHold, (unsigned int)pMsg->centralRelay);
+}
+#endif
 
 /**
   ****************************************************************************************
@@ -3027,7 +4801,7 @@ void nw_resource_grant_init(u8 maxNodeNum)
     plLog(INF, "FIDBG rg room: ctrlTb=%u fi=%u need=%u arqRoom=%u\r\n",
         (unsigned int)nw_sf_get_ctrl_tb_bytes(6),
         (unsigned int)sizeof(frameResourceInfos_t),
-        (unsigned int)(sizeof(frameResourceInfos_t) + 16U + 24U),
+        (unsigned int)(sizeof(frameResourceInfos_t) + 16U + NW_RG_ARQ_FB_ALLOWANCE),
         (unsigned int)rg_ctrl_cell_has_arq_room(1));
 #endif
 
@@ -3035,10 +4809,44 @@ void nw_resource_grant_init(u8 maxNodeNum)
     memset(&frameResourceInfos, 0, sizeof(frameResourceInfos));
     memset(&resourceAllocateTable, 0, sizeof(resourceAllocateTable));
     memset(resourceLinkReports,0,sizeof(resourceLinkReports));
+#if NW_RG_CENTRAL_SCHED
+    /* Slave nodes call nw_resource_grant_init() on every node-info update.
+     * Do not wipe an already-applied central grant at that boundary: the next
+     * periodic update still expects the same epoch's masks. */
+    if((!s_centralAppliedValid) && (!s_centralPendingValid))
+    {
+        memset(s_centralApplied, 0, sizeof(s_centralApplied));
+        memset(s_centralPending, 0, sizeof(s_centralPending));
+        s_centralAppliedEpoch = 0;
+        s_centralPendingEpoch = 0;
+        s_centralEpochSeq = 0;
+        s_centralPendingValid = 0;
+        s_centralAppliedValid = 0;
+        s_centralPendingHold = 0;
+        s_centralCooldown = 0;
+        s_centralLoggedEpoch = 0;
+        s_centralCoordinatorId = NW_RG_CENTRAL_MASTER_ID;
+        s_centralMasterSeen = 0;
+        s_centralMasterLastRxPeriod = 0;
+        s_centralPeriodCounter = 0;
+        s_centralDescendantMap = 0;
+        memset(s_neighborParent, 0, sizeof(s_neighborParent));
+    }
+    plLog(INF, "FIDBG central cfg: enabled=%d master=%u backup=%u maxNodes=%u active=%u\r\n",
+        (int)NW_RG_CENTRAL_SCHED, (unsigned int)s_centralCoordinatorId,
+        (unsigned int)NW_RG_CENTRAL_BACKUP_ID,
+        (unsigned int)NW_RG_CENTRAL_MAX_NODES, (unsigned int)rg_central_active());
+#endif
 
     frameResourceInfos.resourceNum = resourceUnitNum;
     frameResourceInfos.nodeIdOfFI  = myNodeId;
 
+#if NW_RG_CENTRAL_SCHED
+    if(rg_central_active() && s_centralAppliedValid)
+    {
+        rg_central_apply_pending();
+    }
+#endif
     nw_resource_grant_update_link_infos();
     nw_resource_grant_update_demand();
 
@@ -3054,6 +4862,248 @@ void nw_resource_grant_init(u8 maxNodeNum)
   * @return void
   ****************************************************************************************
   */
+const nwNeighborDemandInfo_t* nw_resource_grant_get_neighbor_demand(u8 neighborNodeId)
+{
+    if((neighborNodeId < 1) || (neighborNodeId > MAX_NODE_NUM))
+    {
+        return NULL;
+    }
+    return &s_neighborDemandInfo[neighborNodeId - 1];
+}
+
+static void nw_rg_update_neighbor_demand(const frameResourceInfos_t* pMsg)
+{
+    nwNeighborDemandInfo_t* pInfo;
+    u8 fromNodeId;
+    u8 fromIdx;
+    u8 i;
+    u8 k;
+    u8 slot;
+    u8 src;
+    u8 di;
+    u8 end;
+    u8 dst;
+    u16 relaySeq;
+    BOOL fromChild;
+    u8 activeLinks = 0;
+    u32 totalBytes = 0;
+    u64 offerToMe = 0;
+    u64 offerToOthers = 0;
+    u16 offerSeq = 0;
+    BOOL offerForMe = FALSE;
+
+    if(pMsg == NULL)
+    {
+        return;
+    }
+    fromNodeId = pMsg->nodeIdOfFI;
+    if((fromNodeId == 0) || (fromNodeId > MAX_NODE_NUM))
+    {
+        return;
+    }
+    if((pMsg->centralMode != 0) &&
+       (fromNodeId == s_centralCoordinatorId) &&
+       (pMsg->centralMaster == s_centralCoordinatorId))
+    {
+        if(!s_centralMasterSeen)
+        {
+            plLog(INF, "FIDBG central master seen: node=%u coordinator=%u\r\n",
+                (unsigned int)get_own_node_id(),
+                (unsigned int)s_centralCoordinatorId);
+        }
+        s_centralMasterSeen = 1;
+        s_centralMasterLastRxPeriod = s_centralPeriodCounter;
+    }
+
+    pInfo = &s_neighborDemandInfo[fromNodeId - 1];
+    fromIdx = (u8)(fromNodeId - 1);
+    if(s_neighborParent[fromIdx] != pMsg->centralParent)
+    {
+        s_neighborParent[fromIdx] = pMsg->centralParent;
+        plLog(INF, "FIDBG central parent: from=%u parent=%u\r\n",
+            (unsigned int)fromNodeId, (unsigned int)pMsg->centralParent);
+    }
+    fromChild = (pMsg->centralParent == get_own_node_id());
+    if(fromChild)
+    {
+        s_centralDescendantMap |= (1UL << fromIdx);
+    }
+    pInfo->valid = 1;
+    pInfo->seq = pMsg->demandSeq;
+    pInfo->reportMap = pMsg->demandReportMap;
+    for(i = 0; i < MAX_NODE_NUM; i++)
+    {
+        u8 fbInfo = (i < NW_RG_CENTRAL_MAX_NODES) ?
+                    pMsg->demandFbInfo[i] : 0;
+        pInfo->fbRu[i] = (u8)(fbInfo & 0x0FU);
+        pInfo->peerFb[i] = (u8)((fbInfo >> 4) & 0x0FU);
+        if(pMsg->demandReportMap & (1UL << i))
+        {
+            pInfo->bytes[i] = pMsg->demandBytes[i];
+            pInfo->ru[i] = pMsg->demandRu[i];
+            pInfo->age[i] = pMsg->demandAge[i];
+            totalBytes += pInfo->bytes[i];
+            activeLinks++;
+        }
+        else
+        {
+            pInfo->bytes[i] = 0;
+            pInfo->ru[i] = 0;
+            pInfo->age[i] = 0;
+        }
+    }
+
+#if NW_RG_CENTRAL_SCHED
+    /* Merge demand snapshots relayed by another node.  This is how a chain
+     * master learns about nodes beyond its one-hop FI range. */
+    if(fromChild)
+    {
+        slot = 0;
+        while((slot < pMsg->relayDemandCount) &&
+              (slot < NW_RG_CENTRAL_RELAY_ENTRY_MAX))
+        {
+            nwNeighborDemandInfo_t *pRelayInfo;
+            u8 groupSrc;
+            u8 groupEnd;
+
+            rg_central_link_decode(pMsg->relayDemandLinkId[slot],
+                                   &groupSrc, &dst);
+            relaySeq = pMsg->relayDemandSeq[slot];
+            groupEnd = (u8)(slot + 1U);
+            while((groupEnd < pMsg->relayDemandCount) &&
+                  (groupEnd < NW_RG_CENTRAL_RELAY_ENTRY_MAX))
+            {
+                u8 nextSrc;
+                u8 nextDst;
+                rg_central_link_decode(pMsg->relayDemandLinkId[groupEnd],
+                                       &nextSrc, &nextDst);
+                if(nextSrc != groupSrc)
+                {
+                    break;
+                }
+                groupEnd++;
+            }
+
+            if((groupSrc == 0) || (groupSrc > MAX_NODE_NUM) ||
+               (groupSrc == fromNodeId) || (groupSrc == get_own_node_id()))
+            {
+                slot = groupEnd;
+                continue;
+            }
+            s_centralDescendantMap |= (1UL << (groupSrc - 1));
+            pRelayInfo = &s_neighborDemandInfo[groupSrc - 1];
+            if(pRelayInfo->valid &&
+               ((s16)(relaySeq - pRelayInfo->seq) <= 0))
+            {
+                slot = groupEnd;
+                continue;
+            }
+            pRelayInfo->valid = 1;
+            pRelayInfo->seq = relaySeq;
+            pRelayInfo->reportMap = 0;
+            for(di = 0; di < MAX_NODE_NUM; di++)
+            {
+                pRelayInfo->bytes[di] = 0;
+                pRelayInfo->ru[di] = 0;
+                pRelayInfo->peerFb[di] = 0;
+                pRelayInfo->fbRu[di] = 0;
+                pRelayInfo->age[di] = 0;
+            }
+            for(end = slot; end < groupEnd; end++)
+            {
+                rg_central_link_decode(pMsg->relayDemandLinkId[end],
+                                       &src, &dst);
+                if((src != groupSrc) || (dst == 0) ||
+                   (dst > NW_RG_CENTRAL_MAX_NODES))
+                {
+                    continue;
+                }
+                pRelayInfo->reportMap |= (1UL << (dst - 1U));
+                pRelayInfo->bytes[dst - 1U] = pMsg->relayDemandBytes[end];
+                pRelayInfo->ru[dst - 1U] = pMsg->relayDemandRu[end];
+                pRelayInfo->fbRu[dst - 1U] =
+                    (u8)(pMsg->relayDemandFbInfo[end] & 0x0FU);
+                pRelayInfo->peerFb[dst - 1U] =
+                    (u8)((pMsg->relayDemandFbInfo[end] >> 4) & 0x0FU);
+                pRelayInfo->age[dst - 1U] = pMsg->relayDemandAge[end];
+            }
+            plLog(INF, "FIDBG demand relay rx: from=%u src=%u seq=%u map=0x%x\r\n",
+                (unsigned int)fromNodeId, (unsigned int)groupSrc,
+                (unsigned int)pRelayInfo->seq,
+                (unsigned int)pRelayInfo->reportMap);
+            slot = groupEnd;
+        }
+    }
+#endif
+
+    for(k = 0; k < NW_RG_XFER_MAX_PEERS; k++)
+    {
+        if((pMsg->releaseOfferMask[k] != 0) &&
+           (pMsg->releaseOfferTo[k] == get_own_node_id()))
+        {
+            offerToMe |= pMsg->releaseOfferMask[k];
+            offerSeq = pMsg->releaseOfferSeq[k];
+            offerForMe = TRUE;
+        }
+        else if(pMsg->releaseOfferMask[k] != 0)
+        {
+            offerToOthers |= pMsg->releaseOfferMask[k];
+        }
+    }
+    s_remoteOfferReserve[fromIdx] = offerToOthers;
+    if(offerForMe)
+    {
+        s_peerOfferMask[fromIdx] = offerToMe;
+        s_peerOfferSeq[fromIdx] = offerSeq;
+        plLog(INF, "FIDBG xfer offer rx: from=%u to=%u mask=0x%llx seq=%u\r\n",
+            (unsigned int)fromNodeId, (unsigned int)get_own_node_id(),
+            (unsigned long long)offerToMe,
+            (unsigned int)offerSeq);
+    }
+    else
+    {
+        s_peerOfferMask[fromIdx] = 0;
+    }
+
+    for(k = 0; k < NW_RG_XFER_MAX_PEERS; k++)
+    {
+        if((pMsg->claimMask[k] != 0) &&
+           (pMsg->claimPeer[k] == get_own_node_id()) &&
+           (pMsg->claimSeq[k] == s_localOfferSeq[fromIdx]))
+        {
+            u64 claimed = pMsg->claimMask[k] & s_localOfferMask[fromIdx];
+            if(claimed != 0)
+            {
+                s_localOfferMask[fromIdx] &= (~claimed);
+                s_localCommitMask[fromIdx] |= claimed;
+                s_localCommitSeq[fromIdx] = s_localOfferSeq[fromIdx];
+                s_localCommitAge[fromIdx] = 0;
+                plLog(INF, "FIDBG xfer claim: from=%u mask=0x%llx remaining=0x%llx\r\n",
+                    (unsigned int)fromNodeId, (unsigned long long)claimed,
+                    (unsigned long long)s_localOfferMask[fromIdx]);
+            }
+        }
+    }
+
+    for(k = 0; k < NW_RG_XFER_MAX_PEERS; k++)
+    {
+        if((pMsg->commitMask[k] != 0) &&
+           (pMsg->commitTo[k] == get_own_node_id()) &&
+           (pMsg->commitSeq[k] == s_peerOfferSeq[fromIdx]))
+        {
+            s_peerOfferMask[fromIdx] &= (~pMsg->commitMask[k]);
+            plLog(INF, "FIDBG xfer commit rx: from=%u mask=0x%llx remaining=0x%llx\r\n",
+                (unsigned int)fromNodeId, (unsigned long long)pMsg->commitMask[k],
+                (unsigned long long)s_peerOfferMask[fromIdx]);
+        }
+    }
+
+    plLog(INF, "FIDBG neighbor demand: from=%u seq=%u map=0x%08lx active=%u totalBytes=%lu\r\n",
+          (unsigned int)fromNodeId, (unsigned int)pInfo->seq,
+          (unsigned long)pInfo->reportMap, (unsigned int)activeLinks,
+          (unsigned long)totalBytes);
+}
+
 void nw_resource_grant_fi_rx_hdl(void *msgBody)
 {
     nwSduIndMsg_t        *pInd;
@@ -3076,8 +5126,130 @@ void nw_resource_grant_fi_rx_hdl(void *msgBody)
         return;
     }
     memcpy(&fiLocal, pCtrl->msgbody, sizeof(fiLocal));
+#if NW_RG_CENTRAL_SCHED
+    rg_central_rx_grant(&fiLocal);
+#endif
+    nw_rg_update_neighbor_demand(&fiLocal);
     update_resourceAllocateTable(&fiLocal, 0);
     update_frameInformation(&fiLocal, 0);
+}
+/**
+  ****************************************************************************************
+  * @brief Dump the subframe resource bitmap after an FI decision: per-link granted
+  *        RU maps, per-node data subframe counts, and a visual rf x sf grid.
+  *        Learning/diagnostic aid; FIDBG-tagged.
+  *
+  * @param[in] void
+  *
+  * @return void
+  ****************************************************************************************
+  */
+void nw_resource_grant_dump_sf_bitmap(void)
+{
+    /* action -> printable char (see sf_usage_action_t) */
+    static const char actChar[SF_ACTION_MAX + 1] =
+        {'.', 'R', 'T', '?', 'B', 'b', 'r', 'C', 'a', 'i', 'i', 'i', 'i', '-', 'x'};
+    sf_schdl_t (*sfSchdlPtr)[10] = &(get_local_node_infos()->sfAssignMap[0]);
+    u8  myNodeId = get_own_node_id();
+    u8  rf, sf;
+    int li;
+    u32 txCnt[MAX_NODE_NUM];
+    u32 rxCnt[MAX_NODE_NUM];
+
+    /* per-link granted RU bitmap */
+    for (li = 0; li < MAX_NODE_NUM; li++)
+    {
+        bandInfosOfLink_t *bl = &bandInfosOfLocalNode.bandInfosOfLink[li];
+        txCnt[li] = 0;
+        rxCnt[li] = 0;
+        if (bl->grantedResourceUnitNum > 0 || bl->waitingForGrantResourceUnitNum > 0)
+        {
+            plLog(INF, "FIDBG map: link %d->%d demand=%u granted=%u wait=%u used=0x%llx waitMap=0x%llx\r\n",
+                myNodeId, li + 1,
+                get_local_node_infos()->dataSfDemand[li].totalDemandDataSfNum,
+                bl->grantedResourceUnitNum,
+                bl->waitingForGrantResourceUnitNum,
+                bl->resourceOfUsedMap, bl->resourceOfWaitUsedMap);
+        }
+    }
+
+    /* the FI just broadcast: own busy=2 and pre-allocated busy=1 RU bitmaps */
+    {
+        u64 ownBusy2 = 0, ownPre = 0;
+        for (li = 0; li < resourceUnitNum; li++)
+        {
+            u8 b = frameResourceInfos.resourceUnitStatus[li].busy;
+            if (b == 2 && frameResourceInfos.resourceUnitStatus[li].srcNodeId == myNodeId)
+                ownBusy2 |= (1ULL << li);
+            else if (b == 1)
+                ownPre |= (1ULL << li);
+        }
+        plLog(INF, "FIDBG map: my FI txBusy2=0x%llx preBusy1=0x%llx\r\n",
+            ownBusy2, ownPre);
+    }
+
+    /* per-node data subframe counts across the superframe */
+    for (rf = 0; rf < 32; rf++)
+    {
+        for (sf = 0; sf < 10; sf++)
+        {
+            u8 nid = sfSchdlPtr[rf][sf].nodeId;
+            if (nid == 0 || nid > MAX_NODE_NUM) continue;
+            if (sfSchdlPtr[rf][sf].action == SF_TX_DATA) txCnt[nid - 1]++;
+            if (sfSchdlPtr[rf][sf].action == SF_RX_DATA) rxCnt[nid - 1]++;
+        }
+    }
+    for (li = 0; li < MAX_NODE_NUM; li++)
+    {
+        if (txCnt[li] > 0 || rxCnt[li] > 0)
+        {
+            plLog(INF, "FIDBG map: node%d gets: TX %lu sf, RX %lu sf per superframe\r\n",
+                li + 1, txCnt[li], rxCnt[li]);
+        }
+    }
+
+    /* RU ownership in both directions (own grants + grants heard from peer FI) */
+    {
+        struct { u8 src; u8 dst; u64 map; } own[MAX_NODE_NUM];
+        int oc = 0, oi;
+        u8  ri;
+        for (ri = 0; (ri < resourceUnitNum) && (ri < MAX_RESOURCE_UNIT_NUM); ri++)
+        {
+            resourceUnitStatus_t *ru = &frameResourceInfos.resourceUnitStatus[ri];
+            if (ru->busy == 0) continue;
+            for (oi = 0; oi < oc; oi++)
+            {
+                if (own[oi].src == ru->srcNodeId && own[oi].dst == ru->dstNodeId) break;
+            }
+            if (oi == oc && oc < MAX_NODE_NUM)
+            {
+                own[oc].src = ru->srcNodeId; own[oc].dst = ru->dstNodeId; own[oc].map = 0; oc++;
+            }
+            if (oi < oc) own[oi].map |= (1ULL << ri);
+        }
+        for (oi = 0; oi < oc; oi++)
+        {
+            u8 pc = 0; u64 m = own[oi].map;
+            while (m) { pc += (u8)(m & 1); m >>= 1; }
+            plLog(INF, "FIDBG map: RU owner %d->%d: 0x%llx (%u RUs)%s\r\n",
+                own[oi].src, own[oi].dst, own[oi].map, pc,
+                (own[oi].src == myNodeId) ? " mine" : " peer");
+        }
+    }
+
+    /* visual grid: rows rf0..31, cols sf0..9 */
+    plLog(INF, "FIDBG map: node%d grid .=idle T=tx R=rx B/b/r=beacon C=ctrl a/i/m=meas\r\n", myNodeId);
+    for (rf = 0; rf < 32; rf++)
+    {
+        char row[12];
+        for (sf = 0; sf < 10; sf++)
+        {
+            u8 a = sfSchdlPtr[rf][sf].action;
+            row[sf] = (a <= SF_ACTION_MAX) ? actChar[a] : 'x';
+        }
+        row[10] = 0;
+        plLog(INF, "FIDBG map: rf%02d |%s|\r\n", rf, row);
+    }
 }
 
 #if FIDBG_RU_DUMP
@@ -3168,8 +5340,163 @@ static void fidbg_dump_ru_status(void)
   * @return void
   ****************************************************************************************
   */
+void nw_resource_grant_mark_ru_used(u8 nodeId, u8 rf, u8 sf)
+{
+    u8 frameIdx;
+    u8 i;
+
+    if((nodeId == 0) || (nodeId > MAX_NODE_NUM))
+    {
+        return;
+    }
+    frameIdx = (u8)(rf % ALLOCATION_FRAME_PERIOD);
+    for(i = 0; i < resourceUnitNum; i++)
+    {
+        resourceUnitPos_t *pPos = &resourceUnitMapTable.resourceUnitPos[i];
+        if((pPos->frameNum == frameIdx) && (pPos->firstSubFrame == sf))
+        {
+            get_local_node_infos()->dataSfDemand[nodeId - 1].ruUsedMaskInPeriod |=
+                (1ULL << i);
+            return;
+        }
+    }
+}
+
+/* Close the previous FI period's RU utilization window and open the next
+ * one.  A "used RU" is a data-subframe PDU reported by the MAC through
+ * TX_NW_DATA_BYTE_TX_FINISH; idle grants produce no such report.  The
+ * snapshot is taken from the confirmed grants before this update's
+ * pre-allocation, so it describes the resources the just-ended period
+ * actually had available. */
+static void rg_update_ru_utilization(void)
+{
+    localNodeInfos_t *pLocalNodeInfo = get_local_node_infos();
+    bandInfosOfLink_t *pBandInfosOfLink;
+    bandDemandInfos_t *pBandDemandInfos;
+    u32 usedRu;
+    u32 usedBytes;
+    u32 grantedRu;
+    u32 util;
+    u64 usedMask;
+    u64 grantedMask;
+    u8 nextGranted;
+    int i;
+
+    for(i = 0; i < MAX_NODE_NUM; i++)
+    {
+        pBandInfosOfLink = &bandInfosOfLocalNode.bandInfosOfLink[i];
+        pBandDemandInfos = &pLocalNodeInfo->dataSfDemand[i];
+
+        usedRu = pBandDemandInfos->ruUsedInPeriod;
+        usedBytes = pBandDemandInfos->ruUsedBytesInPeriod;
+        grantedRu = pBandDemandInfos->ruGrantedSnapshot;
+        usedMask = pBandDemandInfos->ruUsedMaskInPeriod;
+        grantedMask = pBandDemandInfos->ruGrantedMaskSnapshot;
+        pBandDemandInfos->ruIdleMaskLast = grantedMask & (~usedMask);
+        util = 0;
+
+        if(grantedRu > 0)
+        {
+            util = (usedRu * 100U) / grantedRu;
+            if(util > 100U)
+            {
+                util = 100U;
+            }
+            pBandDemandInfos->ruUtilLast = (u8)util;
+            if(!pBandDemandInfos->ruUtilValid)
+            {
+                pBandDemandInfos->ruUtilAvg = (u8)util;
+                pBandDemandInfos->ruUtilValid = 1;
+            }
+            else
+            {
+                pBandDemandInfos->ruUtilAvg =
+                    (u8)(((u32)pBandDemandInfos->ruUtilAvg * 3U + util) / 4U);
+            }
+        }
+        else
+        {
+            pBandDemandInfos->ruUtilLast = 0;
+        }
+
+        nextGranted = (pBandInfosOfLink->grantedResourceUnitNum > 255U) ?
+                      255U : (u8)pBandInfosOfLink->grantedResourceUnitNum;
+        if((grantedRu > 0) || (usedRu > 0) || (nextGranted > 0))
+        {
+            plLog(INF, "FIDBG ru util: node%d granted=%lu used=%lu bytes=%lu last=%u%% avg=%u%% nextGranted=%u\r\n",
+                i + 1, (unsigned long)grantedRu, (unsigned long)usedRu,
+                (unsigned long)usedBytes, (unsigned int)pBandDemandInfos->ruUtilLast,
+                (unsigned int)pBandDemandInfos->ruUtilAvg, (unsigned int)nextGranted);
+        }
+
+        pBandDemandInfos->ruGrantedSnapshot = nextGranted;
+        pBandDemandInfos->ruGrantedMaskSnapshot = pBandInfosOfLink->resourceOfUsedMap;
+        pBandDemandInfos->ruUsedInPeriod = 0;
+        pBandDemandInfos->ruUsedBytesInPeriod = 0;
+        pBandDemandInfos->ruUsedMaskInPeriod = 0;
+    }
+}
+
+#if NW_RG_CENTRAL_SCHED
+static void nw_resource_grant_central_periodic_update(void)
+{
+    u8 myId = get_own_node_id();
+
+    s_centralPeriodCounter++;
+#if NW_RG_CENTRAL_SCHED
+    if((myId == NW_RG_CENTRAL_BACKUP_ID) &&
+       (s_centralCoordinatorId != myId) &&
+       (s_centralMasterSeen != 0) &&
+       ((u16)(s_centralPeriodCounter - s_centralMasterLastRxPeriod) >
+        (u16)NW_RG_CENTRAL_MASTER_TIMEOUT_PERIODS))
+    {
+        u8 oldCoordinator = s_centralCoordinatorId;
+        if((oldCoordinator >= 1) && (oldCoordinator <= MAX_NODE_NUM))
+        {
+            memset(&s_neighborDemandInfo[oldCoordinator - 1U], 0,
+                   sizeof(s_neighborDemandInfo[oldCoordinator - 1U]));
+            s_centralDescendantMap &= ~(1UL << (oldCoordinator - 1U));
+        }
+        s_centralCoordinatorId = myId;
+        s_centralPendingValid = 0;
+        s_centralCooldown = 0;
+        s_centralMasterLastRxPeriod = s_centralPeriodCounter;
+        if(s_centralAppliedValid)
+        {
+            s_centralEpochSeq = s_centralAppliedEpoch;
+        }
+        plLog(INF, "FIDBG central coordinator: node=%u take over (backup)\r\n",
+            (unsigned int)myId);
+    }
+#endif
+
+    rg_update_ru_utilization();
+    rg_central_apply_pending();
+    nw_resource_grant_update_link_infos();
+    nw_resource_grant_update_demand();
+    if((myId == s_centralCoordinatorId) &&
+       (!s_centralPendingValid) && (s_centralCooldown == 0))
+    {
+        rg_central_compute_pending();
+    }
+    update_tx_rx_sf_schdl();
+    send_frameInformation();
+    nw_resource_grant_dump_sf_bitmap();
+    init_frameInformation();
+}
+#endif
+
 void nw_resource_grant_periodic_update(void)
 {
+#if NW_RG_CENTRAL_SCHED
+    if(rg_central_active())
+    {
+        nw_resource_grant_central_periodic_update();
+        return;
+    }
+#endif
+    rg_update_ru_utilization();
+
     // FIDBG: FI sequence entry, dump per-neighbour demand/allocated snapshot
     {
         localNodeInfos_t *p = get_local_node_infos();
@@ -3206,7 +5533,7 @@ void nw_resource_grant_periodic_update(void)
 #if FIDBG_RU_DUMP
     /* fi/al: grants advertised in the previous period; map: the template just
        rebuilt from them for the current 80 ms period. */
-    fidbg_dump_ru_status();
+    //fidbg_dump_ru_status();
 #endif
 
     update_resourceAllocateTable(NULL, 1);
@@ -3214,6 +5541,7 @@ void nw_resource_grant_periodic_update(void)
 
     send_frameInformation();
 
+    nw_resource_grant_dump_sf_bitmap();
     init_frameInformation();
     init_resourceAllocateTable();
 }

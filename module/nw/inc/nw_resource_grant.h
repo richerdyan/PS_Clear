@@ -27,7 +27,10 @@ extern "C" {
 
 #ifdef DYNAMIC_SF_ALLOC
 
-#define MAX_RESOURCE_UNIT_NUM      (32)
+#define MAX_RESOURCE_UNIT_NUM      (64)
+
+/* subframes per resource unit: 1 (finer granularity, 64 RUs per 8-rf period) */
+#define NUMBER_SUBFRAME_PER_RESOURCEUNIT   (1)
 #define MAX_REQMSGELEM_NUM         (6)
 #define NW_RG_ALLOC_PERIOD_FRAMES  (8)    /* resource allocation period in radio frames */
 #define NW_MESH_SF0_NUM            (1)    /*NW_MESH sf0Num */
@@ -57,26 +60,27 @@ extern "C" {
 #define NW_RG_FB_CTRL_CELLS            (4)
 #endif
 
-/* Feedback cadence targets.  40 ms is 2x the ARQ report throttle (20 ms);
- * 20 ms is the AM 24 Mbps profile: a 64-SDU (=64 KB) window can then turn
- * over at ~26 Mbps, whereas 40 ms is limited to ~13 Mbps.  Below 40 ms the
- * control cells alone are not enough; the sender reserves data RU slots for
- * the receiver's extra ARQ opportunities (see NW_RG_PEER_FB_RESERVE_SLOTS). */
+/* Feedback cadence targets.  The log at 14:10 showed that with a 20 ms
+ * opportunity grid the 128-SDU window left ~59 entries newer than the
+ * feedback sample: 4 ms MAC prefill + 7 ms feedback build/air, so only the
+ * older ~60-70 SDUs were released per report.  Halve the cadence to 10 ms
+ * so the same window turns over sooner; NW reserves ~4 data RUs per 80 ms
+ * for the receiver's extra opportunities (see NW_RG_FB_TARGET_MS users). */
 #ifndef NW_RG_FB_TARGET_MS
-#define NW_RG_FB_TARGET_MS             (20)//(40)
+#define NW_RG_FB_TARGET_MS             (10)//(20)//(40)
 #endif
 #ifndef NW_RG_FB_TIGHT_MS
-#define NW_RG_FB_TIGHT_MS              (20)
+#define NW_RG_FB_TIGHT_MS              (10)
 #endif
 #ifndef NW_RG_FB_TIGHT_WIN
-#define NW_RG_FB_TIGHT_WIN             (48)   /* 3/4 of TX_AM_ARQ_MAX_WIN_LEN=64 */
+#define NW_RG_FB_TIGHT_WIN             (96)   /* 3/4 of TX_AM_ARQ_MAX_WIN_LEN=128 */
 #endif
-/* Feedback-limited proxy when the window occupancy is not visible locally.
- * The 40 ms grid supports 64 SDU / 40 ms = 12.8 Mbps; above that the sender
- * fills its window before the next feedback chance, so switch to 20 ms.
- * 12.8 Mbps at 1 KB/SDU = 128 AM PDUs per 80 ms = 128 x 14 B of reports. */
+/* Feedback-limited proxy: when the window is nearly full, or a link reports
+ * this many ARQ bytes per period, `tight` is set.  With both target and tight
+ * cadence now at 10 ms this only keeps the existing reserve/hysteresis flag;
+ * the old 40/20 ms profile used it to switch from 40 ms to 20 ms. */
 #ifndef NW_RG_FB_TIGHT_BYTES
-#define NW_RG_FB_TIGHT_BYTES           (1792) /* 128 x MAX_ARQ_PAYLOAD_SIZE(14) */
+#define NW_RG_FB_TIGHT_BYTES           (2816) /* 128 x MAX_ARQ_PAYLOAD_SIZE(22) */
 #endif
 
 /* Keep the feedback grid alive this many 80 ms periods after the last ARQ
@@ -85,11 +89,12 @@ extern "C" {
 #define NW_RG_FB_HOLD_PERIODS          (2)
 #endif
 
-/* Data RUs left free by an AM sender so the peer can place its 20 ms feedback
- * opportunity at the 20 ms midpoints of its 40 ms control-cell grid.  The
- * positions used are every (resourceUnitNum / this) slots; with 32 RUs this
- * is 8 RUs at slots 0,4,8,...,28.  All possible 20 ms midpoints of an 8-frame
- * control grid are among those slots. */
+/* Fallback number of data RUs to leave free for a peer's extra ARQ
+ * opportunities.  For the 10 ms target the peer's extra RU positions are the
+ * midpoints of its 20 ms SF1 grid; with max_node_cnt=2 the two SF1 grids are
+ * interleaved, so those midpoints coincide with this node's own SF1 grid and
+ * nw_resource_grant.c reserves that exact 4-position mask where possible.
+ * This stride value is the conservative fallback for other layouts. */
 #ifndef NW_RG_PEER_FB_RESERVE_SLOTS
 #define NW_RG_PEER_FB_RESERVE_SLOTS    (8)
 #endif
@@ -126,6 +131,99 @@ extern "C" {
 #define NW_RG_RELEASE_STEP             (2)
 #endif
 
+/* Limited-scope fast lane (first step toward an FI-EFA urgency pool).
+ * Keep this many pre-authorized data RUs alive per one-hop link so a newly
+ * arrived sparse/short burst can use an already confirmed data grant instead
+ * of waiting for busy1 -> busy2 -> schedule.  This deliberately applies only
+ * to small networks (the current 2-node test case) and is skipped while an
+ * AM feedback/window is active, so the ARQ feedback grid and AM throughput
+ * are not disturbed.  It is a fast lane, not full FI-EFA claim/rel/commit. */
+#ifndef NW_RG_FAST_LANE_RU
+#define NW_RG_FAST_LANE_RU             (1)
+#endif
+#ifndef NW_RG_FAST_LANE_MAX_NODES
+#define NW_RG_FAST_LANE_MAX_NODES      (2)
+#endif
+
+/* Keep the fast-lane base RU, but reclaim RUs above that base once the link's
+ * data-RU utilization has stayed low.  The base RU is never released here;
+ * AM/ARQ/feedback links are excluded because their grant carries control-plane
+ * value that the data-RU utilization metric does not capture. */
+#ifndef NW_RG_SURPLUS_UTIL_LOW_PCT
+#define NW_RG_SURPLUS_UTIL_LOW_PCT     (30)
+#endif
+#ifndef NW_RG_SURPLUS_RELEASE_STEP
+#define NW_RG_SURPLUS_RELEASE_STEP     (2)
+#endif
+#ifndef NW_RG_FAST_LANE_GUARD_PERIODS
+#define NW_RG_FAST_LANE_GUARD_PERIODS  (8)
+#endif
+/* A one-hop neighbour reporting at least this many RUs raises the pressure
+ * signal used to reclaim our own idle surplus faster. */
+#ifndef NW_RG_NEIGHBOR_PRESSURE_RU
+#define NW_RG_NEIGHBOR_PRESSURE_RU    (8)
+#endif
+#ifndef NW_RG_NEIGHBOR_RELEASE_STEP
+#define NW_RG_NEIGHBOR_RELEASE_STEP   (4)
+#endif
+#ifndef NW_RG_XFER_TTL_PERIODS
+#define NW_RG_XFER_TTL_PERIODS        (4)
+#endif
+#ifndef NW_RG_XFER_MAX_PEERS
+#define NW_RG_XFER_MAX_PEERS          (4)
+#endif
+#ifndef NW_RG_FAIR_REBALANCE_ENABLE
+#define NW_RG_FAIR_REBALANCE_ENABLE   (1)
+#endif
+#ifndef NW_RG_FAIR_HYSTERESIS_RU
+#define NW_RG_FAIR_HYSTERESIS_RU      (2)
+#endif
+#ifndef NW_RG_FAIR_REBALANCE_STEP
+#define NW_RG_FAIR_REBALANCE_STEP     (8)
+#endif
+#ifndef NW_RG_FAIR_MIN_FLOW_BYTES
+#define NW_RG_FAIR_MIN_FLOW_BYTES     (256)
+#endif
+
+/* Central scheduling domain prototype.  One master computes the complete
+ * 64-RU data plan and broadcasts per-transmitter/per-destination masks in FI;
+ * slave nodes only report demand and apply the granted masks.  The first
+ * stage covers a one-hop scheduling domain (max 4 nodes); multi-hop control
+ * relay is a later extension. */
+#ifndef NW_RG_CENTRAL_SCHED
+#define NW_RG_CENTRAL_SCHED            (1)
+#endif
+#ifndef NW_RG_CENTRAL_MAX_NODES
+#define NW_RG_CENTRAL_MAX_NODES         (8)
+#endif
+/* Compact FI tables.  Active links, not the N*N matrix, are transmitted.
+ * 24 links cover an 8-node chain and a 5-node full mesh; larger meshes need
+ * multiple scheduling domains. */
+#ifndef NW_RG_CENTRAL_MAX_LINKS
+#define NW_RG_CENTRAL_MAX_LINKS         (24)
+#endif
+#ifndef NW_RG_CENTRAL_RELAY_ENTRY_MAX
+#define NW_RG_CENTRAL_RELAY_ENTRY_MAX   (20)
+#endif
+#ifndef NW_RG_CENTRAL_MASTER_ID
+#define NW_RG_CENTRAL_MASTER_ID         (1)
+#endif
+#ifndef NW_RG_CENTRAL_BACKUP_ID
+#define NW_RG_CENTRAL_BACKUP_ID         (2)
+#endif
+#ifndef NW_RG_CENTRAL_MASTER_TIMEOUT_PERIODS
+#define NW_RG_CENTRAL_MASTER_TIMEOUT_PERIODS (4)
+#endif
+/* Periods between master grant issue and its activation.  A plan is relayed
+ * one hop per period; the hold count lets all nodes in a multi-hop tree apply
+ * the same epoch together. */
+#ifndef NW_RG_CENTRAL_HOLD_PERIODS
+#define NW_RG_CENTRAL_HOLD_PERIODS      (3)
+#endif
+#ifndef NW_RG_CENTRAL_RELAY_DEMAND_MAX
+#define NW_RG_CENTRAL_RELAY_DEMAND_MAX  (NW_RG_CENTRAL_MAX_NODES)
+#endif
+
 
 //structure of Frame inforamtion
 typedef struct
@@ -148,7 +246,67 @@ typedef struct
 #ifdef DYNAMIC_SF_ALLOC_MFTDMA
     u32 rxNodeBitmap[MAX_RESOURCE_UNIT_NUM]; //reported RX occupancy for direction-aware reuse
 #endif
+    /* One-hop demand snapshot broadcast with this FI.  The report is a
+     * snapshot of the sender's per-destination pending data; zero bytes is a
+     * valid report, and demandReportMap says which destination entries are
+     * present.  This is discovery/visibility only: it does not by itself
+     * change which RUs a node grants. */
+    u32 demandReportMap;                    // bit (dstNodeId-1): report present
+    u16 demandSeq;                          // FI demand snapshot sequence
+    u16 demandBytes[MAX_NODE_NUM];          // pending data bytes per destination
+    u8  demandRu[MAX_NODE_NUM];             // estimated RU need per destination
+    /* Low nibble: sender's own fbRuNeed, high nibble: peerFbRuNeed.
+     * Central scheduling only supports up to NW_RG_CENTRAL_MAX_NODES. */
+    u8  demandFbInfo[NW_RG_CENTRAL_MAX_NODES];
+    u16 demandAge[MAX_NODE_NUM];            // age of pending demand, in FI periods
+    /* Minimal FI-based release/claim handshake: the releasing node advertises
+     * RUs it has already released, the target neighbour preferentially claims
+     * them through its normal allocation and reports the claimed mask back. */
+    u64 releaseOfferMask[NW_RG_XFER_MAX_PEERS];
+    u8  releaseOfferTo[NW_RG_XFER_MAX_PEERS];
+    u16 releaseOfferSeq[NW_RG_XFER_MAX_PEERS];
+    u64 claimMask[NW_RG_XFER_MAX_PEERS];
+    u8  claimPeer[NW_RG_XFER_MAX_PEERS];
+    u16 claimSeq[NW_RG_XFER_MAX_PEERS];
+    u64 commitMask[NW_RG_XFER_MAX_PEERS];
+    u8  commitTo[NW_RG_XFER_MAX_PEERS];
+    u16 commitSeq[NW_RG_XFER_MAX_PEERS];
+    /* Central scheduling-domain grant.  The master owns every entry; each
+     * node applies its own transmitter row.  A slave only reads grants from
+     * centralMaster.  centralGrantValid=0 means no central plan is present. */
+    u8  centralMode;
+    u8  centralMaster;
+    u16 centralEpoch;
+    u8  centralGrantValid;
+    u8  centralRelay;
+    u8  centralParent;
+    u8  centralHold;
+    /* Active-link grant table.  Each entry packs (tx-1)*8 + (dst-1). */
+    u8  centralGrantLinkCount;
+    u8  centralGrantLinkId[NW_RG_CENTRAL_MAX_LINKS];
+    u64 centralGrantLinkMask[NW_RG_CENTRAL_MAX_LINKS];
+    /* Multi-hop demand relay.  Each entry is (src-1)*8 + (dst-1); entries for
+     * one source are contiguous and share the same demand seq. */
+    u8  relayDemandCount;
+    u8  relayDemandLinkId[NW_RG_CENTRAL_RELAY_ENTRY_MAX];
+    u16 relayDemandSeq[NW_RG_CENTRAL_RELAY_ENTRY_MAX];
+    u16 relayDemandBytes[NW_RG_CENTRAL_RELAY_ENTRY_MAX];
+    u8  relayDemandRu[NW_RG_CENTRAL_RELAY_ENTRY_MAX];
+    u8  relayDemandFbInfo[NW_RG_CENTRAL_RELAY_ENTRY_MAX];
+    u16 relayDemandAge[NW_RG_CENTRAL_RELAY_ENTRY_MAX];
 }frameResourceInfos_t;
+
+typedef struct
+{
+    u8  valid;
+    u16 seq;
+    u32 reportMap;
+    u16 bytes[MAX_NODE_NUM];
+    u8  ru[MAX_NODE_NUM];
+    u8  peerFb[MAX_NODE_NUM];
+    u8  fbRu[MAX_NODE_NUM];
+    u16 age[MAX_NODE_NUM];
+}nwNeighborDemandInfo_t;
 
 // resource request message body
 /*
@@ -202,8 +360,8 @@ typedef struct
     u8   dstNodeId;                                    /// destination of point-to-point link
     u8   grantedResourceUnitNum;                       /// number of resource units which have been granted to this ptp link
     u8   waitingForGrantResourceUnitNum;               /// number of resource units which is waiting for being granted to this ptp link
-    u32  resourceOfUsedMap;                            /// granted resource units mapping
-    u32  resourceOfWaitUsedMap;                        /// pre-granted resource units mapping
+    u64  resourceOfUsedMap;                            /// granted resource units mapping (64 RUs at 1 sf/RU)
+    u64  resourceOfWaitUsedMap;                        /// pre-granted resource units mapping (64 RUs at 1 sf/RU)
 }bandInfosOfLink_t;
 
 typedef struct
@@ -287,6 +445,15 @@ void nw_resource_grant_init(u8 maxNodeNum);
 void nw_resource_grant_fi_rx_hdl(void *msgBody);
 void nw_resource_grant_periodic_update(void);
 void nw_resource_grant_update_link_infos(void);
+
+/* Latest demand snapshot received from a one-hop FI sender.  The cache is
+ * read-only outside the resource-grant module and is intended to be consumed
+ * by the later use-first/release policy. */
+const nwNeighborDemandInfo_t* nw_resource_grant_get_neighbor_demand(u8 neighborNodeId);
+
+/* Per-RU utilization feedback from the MAC: record that data RU (rf,sf) was
+ * actually transmitted for the given destination. */
+void nw_resource_grant_mark_ru_used(u8 nodeId, u8 rf, u8 sf);
 
 #endif
 

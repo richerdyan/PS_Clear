@@ -70,7 +70,7 @@ u32 w_join_cnf_time_dura = JOIN_NW_DURA;
 u32 bea_mon_ticks = 0;  //to check the beacon alive counters
 u8 running_case_mark = 0;
 #define ROOT_RESEL_CONFIRM  (1)   /* multi-hop: confirm-window rounds before the min online node self-elects */
-#define ROOT_RESEL_SEARCH_DURA  (TIME_TO_TICKS(32*10))   /* multi-hop: re-election search round = 1 superframe (320ms) */
+#define ROOT_RESEL_SEARCH_DURA  (TIME_TO_TICKS(640))   /* multi-hop: re-election search round = 3000ms; node3 (3 rounds) self-elects after ~980ms + 3x3000ms ≈ 10s */
 ra_st  nw_st = NW_INIT;
 bool has_join_network = FALSE;
 u8  rootNodeId = 1;             /* running root id (multi-hop root re-election); init = NVM nodeId==1 */

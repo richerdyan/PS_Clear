@@ -5746,7 +5746,6 @@ void nw_get_sf_schdl_infos(u8 sfIdx,u8 rfIdx,sf_schdl_t* sf_schdl)
 		    else if ((sfSchdlPtr[rfIdx][sfIdx].action == SF_DETECT_PSS) && (oneHopMap & (1L<<(sfSchdlPtr[rfIdx][sfIdx].nodeId - 1))) )
 		    {
 		        sfSchdlPtr[rfIdx][sfIdx].action = SF_RX_BEACON;
-		        sfSchdlPtr[rfIdx][1].action = SF_RX_BEACON;
 		        ptr->action = sfSchdlPtr[rfIdx][sfIdx].action;  //tx data
 		        ptr->nodeId = sfSchdlPtr[rfIdx][sfIdx].nodeId;
 		    }
@@ -5818,7 +5817,6 @@ void nw_get_sf_schdl_infos(u8 sfIdx,u8 rfIdx,sf_schdl_t* sf_schdl)
 	    else if ((sfSchdlPtr[rfIdx][sfIdx].action == SF_DETECT_PSS) && (oneHopMap & (1L<<(sfSchdlPtr[rfIdx][sfIdx].nodeId - 1))) )
 	    {
 	        sfSchdlPtr[rfIdx][sfIdx].action = SF_RX_BEACON;
-	        sfSchdlPtr[rfIdx][1].action = SF_RX_BEACON;
 	        ptr->action = sfSchdlPtr[rfIdx][sfIdx].action;  //tx data
 	        ptr->nodeId = sfSchdlPtr[rfIdx][sfIdx].nodeId;
 	    }

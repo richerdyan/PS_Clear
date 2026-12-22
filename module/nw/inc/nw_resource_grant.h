@@ -187,14 +187,29 @@ extern "C" {
 
 /* Central scheduling domain prototype.  One master computes the complete
  * 64-RU data plan and broadcasts per-transmitter/per-destination masks in FI;
- * slave nodes only report demand and apply the granted masks.  The first
- * stage covers a one-hop scheduling domain (max 4 nodes); multi-hop control
- * relay is a later extension. */
-#ifndef NW_RG_CENTRAL_SCHED
-#define NW_RG_CENTRAL_SCHED            (1)
-#endif
+ * slave nodes only report demand and apply the granted masks.  The current
+ * domain supports up to 8 nodes; multi-hop control-tree relay is implemented
+ * and still under test. */
 #ifndef NW_RG_CENTRAL_MAX_NODES
 #define NW_RG_CENTRAL_MAX_NODES         (8)
+#endif
+/* Compile-time network scale selector.  This is deliberately a build-time
+ * decision, not a runtime adaptive switch: networks planned for more than
+ * NW_RG_CENTRAL_MAX_NODES nodes are built with the distributed scheduler;
+ * smaller networks keep the central scheduler.  Override for larger
+ * deployments with, for example, -DNW_RG_NETWORK_MAX_NODES=16. */
+#ifndef NW_RG_NETWORK_MAX_NODES
+#define NW_RG_NETWORK_MAX_NODES         (NW_RG_CENTRAL_MAX_NODES)
+#endif
+#ifndef NW_RG_CENTRAL_SCHED
+#if (NW_RG_NETWORK_MAX_NODES > NW_RG_CENTRAL_MAX_NODES)
+#define NW_RG_CENTRAL_SCHED             (0)
+#else
+#define NW_RG_CENTRAL_SCHED             (1)
+#endif
+#endif
+#if (NW_RG_CENTRAL_SCHED != 0) && (NW_RG_NETWORK_MAX_NODES > NW_RG_CENTRAL_MAX_NODES)
+#error "NW_RG_CENTRAL_SCHED requires NW_RG_NETWORK_MAX_NODES <= NW_RG_CENTRAL_MAX_NODES"
 #endif
 /* Compact FI tables.  Active links, not the N*N matrix, are transmitted.
  * 24 links cover an 8-node chain and a 5-node full mesh; larger meshes need
@@ -216,6 +231,26 @@ extern "C" {
 #endif
 #ifndef NW_RG_CENTRAL_PARENT_TIMEOUT_PERIODS
 #define NW_RG_CENTRAL_PARENT_TIMEOUT_PERIODS (4)
+#endif
+/* Drop a neighbor's demand snapshot when no direct FI or relayed FI for it
+ * has been received for this many central periods.  Without this expiry, a
+ * node that leaves the network keeps receiving scheduled RUs forever. */
+#ifndef NW_RG_CENTRAL_NEIGHBOR_TIMEOUT_PERIODS
+#define NW_RG_CENTRAL_NEIGHBOR_TIMEOUT_PERIODS (4)
+#endif
+/* On coordinator takeover, leave enough epoch head-room above the local
+ * applied epoch.  The old master may have advanced several epochs while the
+ * backup was already timing it out; reusing those epoch numbers makes two
+ * different plans share the same epoch and splits the domain. */
+#ifndef NW_RG_CENTRAL_TAKEOVER_EPOCH_GUARD
+#define NW_RG_CENTRAL_TAKEOVER_EPOCH_GUARD (16)
+#endif
+/* Keep the previous master's active schedule while followers still have to
+ * hear the new coordinator's epoch.  Recomputing immediately from an empty
+ * demand snapshot makes the new master schedule no data while its children
+ * continue to transmit under the old plan, which stalls AM ARQ. */
+#ifndef NW_RG_CENTRAL_TAKEOVER_HOLD_EPOCHS
+#define NW_RG_CENTRAL_TAKEOVER_HOLD_EPOCHS (16)
 #endif
 /* Periods between master grant issue and its activation.  A plan is relayed
  * one hop per period; the hold count lets all nodes in a multi-hop tree apply

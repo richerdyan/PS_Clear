@@ -78,6 +78,11 @@ fault_handler_st f_handler_st = NW_NORMAL;
 tx_mac_buff_t pmsg_ctl_buff[TX_MAC_QUE_SIZE-1];
 
 u32 gulNvNodeBasicInfoLoadFlag = 0;
+/* Last radio frame in which the central scheduler ran.  The central update
+ * must not be tied to sf==0: under AM load nw_access can enter a frame at a
+ * later subframe, and skipping the whole 8-frame allocation period lets the
+ * fixed backup take over even though the master is still alive. */
+static u8 s_lastCentralAllocRf = 0xFFU;
 #ifdef COEXIST_OPTI_EN
 	coexist_cont_t coexist ={0};	
 #endif
@@ -2047,8 +2052,17 @@ do \
         }
 #ifndef DYN_SF_SCHDL
         u8 idx = (rf / RF_NUM_IN_REGION);
+#ifdef DYNAMIC_SF_ALLOC
+        BOOL centralDue = (BOOL)((default_nw_type == NW_MESH) &&
+            ((rf % NW_RG_ALLOC_PERIOD_FRAMES) == 0) &&
+            (s_lastCentralAllocRf != rf));
+#else
+        BOOL centralDue = FALSE;
+#endif
         /*! Do pre-assignment in every schedule region.*/
-        if ((rf % RF_NUM_IN_REGION == 0) && (sf == 0) && (nw_st > NW_START_NODE_DETECT))
+        if ((rf % RF_NUM_IN_REGION == 0) &&
+            ((sf == 0) || centralDue) &&
+            (nw_st > NW_START_NODE_DETECT))
         {
             // FIDBG: dump the FI activation gates once per region
             plLog(INF, "FIDBG gate: rf=%u nw_st=%d nw_type=%d MESH=%d rg_period_hit=%d\r\n",
@@ -2056,8 +2070,9 @@ do \
             if(default_nw_type == NW_MESH)
             {
 #ifdef DYNAMIC_SF_ALLOC
-                if((rf % NW_RG_ALLOC_PERIOD_FRAMES) == 0)
+                if(centralDue)
                 {
+                    s_lastCentralAllocRf = rf;
                     plLog(INF, "FIDBG: call nw_resource_grant_periodic_update (rf=%u)\r\n", rf);
                     nw_resource_grant_periodic_update();  //dynamic FI-based allocation
                 }
@@ -2065,7 +2080,7 @@ do \
                 nw_tx_rx_sf_schdl(idx, RF_NUM_IN_REGION, 0);  //update tx sf assignment table
 #endif
             }
-            else if((default_nw_type == NW_STAR) && (myNodeId == 1))
+            else if((default_nw_type == NW_STAR) && (myNodeId == 1) && (sf == 0))
             {
                 nw_tx_rx_sf_schdl_with_interfer(idx, RF_NUM_IN_REGION, 0);
             }

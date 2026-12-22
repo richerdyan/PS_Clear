@@ -146,6 +146,7 @@ static u8  s_centralPendingValid;
 static u8  s_centralAppliedValid;
 static u8  s_centralPendingHold;
 static u8  s_centralCooldown;
+static u8  s_centralTakeoverHold;
 static u16 s_centralLoggedEpoch;
 static u8  s_centralCoordinatorId;
 static u8  s_centralMasterSeen;
@@ -160,10 +161,17 @@ extern u8 find_nexthop(u8 dest);
 
 static BOOL rg_central_active(void)
 {
+#if NW_RG_CENTRAL_SCHED
     u8 myId = get_own_node_id();
+    /* The scheduler mode is selected at build time by NW_RG_NETWORK_MAX_NODES.
+     * Keep the node-count guard as a safety check against a mismatched build;
+     * a >8-node deployment must be built with the distributed scheduler. */
     return (myId != 0) &&
            (myId <= NW_RG_CENTRAL_MAX_NODES) &&
            (max_node_cnt <= NW_RG_CENTRAL_MAX_NODES);
+#else
+    return FALSE;
+#endif
 }
 
 static u8 rg_central_parent_node(void)
@@ -230,6 +238,30 @@ static void rg_central_rebuild_descendants(void)
     }
 }
 
+/* A takeover must never reuse an epoch that the old coordinator may still be
+ * issuing.  Jump beyond the highest locally known applied/pending epoch plus
+ * a guard that covers the master-timeout window. */
+static void rg_central_epoch_jump_for_takeover(void)
+{
+    u16 baseEpoch = 0;
+
+    if(s_centralAppliedValid)
+    {
+        baseEpoch = s_centralAppliedEpoch;
+    }
+    if(s_centralPendingValid &&
+       ((s16)(s_centralPendingEpoch - baseEpoch) > 0))
+    {
+        baseEpoch = s_centralPendingEpoch;
+    }
+    if((s16)(s_centralEpochSeq - baseEpoch) <
+       (s16)NW_RG_CENTRAL_TAKEOVER_EPOCH_GUARD)
+    {
+        s_centralEpochSeq =
+            (u16)(baseEpoch + (u16)NW_RG_CENTRAL_TAKEOVER_EPOCH_GUARD);
+    }
+}
+
 static void rg_central_take_coordinator(u8 failedParent, const char *pReason)
 {
     u8 myId = get_own_node_id();
@@ -244,14 +276,13 @@ static void rg_central_take_coordinator(u8 failedParent, const char *pReason)
         s_centralDescendantMap &= ~(1UL << (failedParent - 1U));
     }
     s_centralCoordinatorId = myId;
+    rg_central_epoch_jump_for_takeover();
+    s_centralTakeoverHold = (s_centralAppliedValid && (s_centralDescendantMap != 0)) ?
+        (u8)NW_RG_CENTRAL_TAKEOVER_HOLD_EPOCHS : 0;
     s_centralPendingValid = 0;
     s_centralCooldown = 0;
     s_centralMasterSeen = 1;
     s_centralMasterLastRxPeriod = s_centralPeriodCounter;
-    if(s_centralAppliedValid)
-    {
-        s_centralEpochSeq = s_centralAppliedEpoch;
-    }
     plLog(INF, "FIDBG central coordinator: node=%u take over (%s, failedParent=%u)\r\n",
         (unsigned int)myId, (pReason != NULL) ? pReason : "tree",
         (unsigned int)failedParent);
@@ -3283,12 +3314,14 @@ static void schedule_fi_control_sf(void)
                 u32 pending = pDemand->tatalDemandDataByteNum;
                 fi.demandBytes[i] = (pending > 0xFFFFU) ? 0xFFFFU : (u16)pending;
                 fi.demandRu[i] = pDemand->totalDemandDataSfNum;
+#if NW_RG_CENTRAL_SCHED
                 if(i < NW_RG_CENTRAL_MAX_NODES)
                 {
                     fi.demandFbInfo[i] =
                         rg_central_fb_pack(pDemand->fbRuNeed,
                                            pDemand->peerFbRuNeed);
                 }
+#endif
                 fi.demandAge[i] = pDemand->demandAge;
                 /* Only an actually active destination belongs in the active
                  * flow report.  Marking every one-hop neighbour made the
@@ -3308,6 +3341,7 @@ static void schedule_fi_control_sf(void)
         u8 myId = get_own_node_id();
         u8 i;
         u8 slot = 0;
+        u8 relayOverflow = 0;
         u8 d;
 
         fi.relayDemandCount = 0;
@@ -3317,8 +3351,7 @@ static void schedule_fi_control_sf(void)
         memset(fi.relayDemandRu, 0, sizeof(fi.relayDemandRu));
         memset(fi.relayDemandFbInfo, 0, sizeof(fi.relayDemandFbInfo));
         memset(fi.relayDemandAge, 0, sizeof(fi.relayDemandAge));
-        for(i = 0; (i < NW_RG_CENTRAL_MAX_NODES) &&
-                    (slot < NW_RG_CENTRAL_RELAY_ENTRY_MAX); i++)
+        for(i = 0; i < NW_RG_CENTRAL_MAX_NODES; i++)
         {
             if((i == (u8)(myId - 1)) ||
                (!s_neighborDemandInfo[i].valid) ||
@@ -3326,11 +3359,15 @@ static void schedule_fi_control_sf(void)
             {
                 continue;
             }
-            for(d = 0; (d < NW_RG_CENTRAL_MAX_NODES) &&
-                        (slot < NW_RG_CENTRAL_RELAY_ENTRY_MAX); d++)
+            for(d = 0; d < NW_RG_CENTRAL_MAX_NODES; d++)
             {
                 if((s_neighborDemandInfo[i].reportMap & (1UL << d)) == 0)
                 {
+                    continue;
+                }
+                if(slot >= (u8)NW_RG_CENTRAL_RELAY_ENTRY_MAX)
+                {
+                    relayOverflow++;
                     continue;
                 }
                 fi.relayDemandLinkId[slot] =
@@ -3346,6 +3383,12 @@ static void schedule_fi_control_sf(void)
             }
         }
         fi.relayDemandCount = slot;
+        if(relayOverflow != 0)
+        {
+            plLog(WARN, "FIDBG central relay demand overflow: max=%u dropped=%u\r\n",
+                (unsigned int)NW_RG_CENTRAL_RELAY_ENTRY_MAX,
+                (unsigned int)relayOverflow);
+        }
     }
 #endif
     /* Minimal FI-level release/claim notice: advertise RUs already released
@@ -4527,6 +4570,20 @@ static void rg_central_apply_pending(void)
     }
 }
 
+static BOOL rg_central_neighbor_fresh(u8 nodeId)
+{
+    u8 idx;
+
+    if((nodeId < 1U) || (nodeId > NW_RG_CENTRAL_MAX_NODES))
+    {
+        return FALSE;
+    }
+    idx = (u8)(nodeId - 1U);
+    return (BOOL)(s_neighborFiSeen[idx] &&
+        ((u16)(s_centralPeriodCounter - s_neighborLastFiPeriod[idx]) <=
+         (u16)NW_RG_CENTRAL_NEIGHBOR_TIMEOUT_PERIODS));
+}
+
 /* Master computes the complete data-RU plan.  All transmitters share one
  * disjoint RU pool in this one-hop prototype.  A later step relaxes this to a
  * conflict graph for hidden-node reuse. */
@@ -4538,10 +4595,13 @@ static void rg_central_compute_pending(void)
     u8 tx, dst;
     u8 active = 0;
     u8 linkCount = 0;
+    u8 overflowLinks = 0;
     u8 need[NW_RG_CENTRAL_MAX_NODES * NW_RG_CENTRAL_MAX_NODES];
     u8 target[NW_RG_CENTRAL_MAX_NODES * NW_RG_CENTRAL_MAX_NODES];
     u8 linkTx[NW_RG_CENTRAL_MAX_NODES * NW_RG_CENTRAL_MAX_NODES];
     u8 linkDst[NW_RG_CENTRAL_MAX_NODES * NW_RG_CENTRAL_MAX_NODES];
+    u8 linkFeedback[NW_RG_CENTRAL_MAX_NODES * NW_RG_CENTRAL_MAX_NODES];
+    u8 nodeLoad[NW_RG_CENTRAL_MAX_NODES];
     u8 base;
     u8 extra;
     u8 used = 0;
@@ -4557,6 +4617,54 @@ static void rg_central_compute_pending(void)
         return;
     }
 
+    /* After a takeover, keep issuing the last applied plan for a few epochs
+     * until the children have had time to receive the new coordinator's
+     * epoch.  Recomputing at once from an empty/stale demand snapshot would
+     * give the new master a different schedule from children still running
+     * the old plan (node3 TX into node2 action=0), which stalls AM ARQ. */
+    if((s_centralTakeoverHold > 0) && (s_centralAppliedValid != 0))
+    {
+        BOOL descendantsFresh = TRUE;
+
+        for(i = 0; (i < NW_RG_CENTRAL_MAX_NODES) && descendantsFresh; i++)
+        {
+            if((s_centralDescendantMap & (1UL << i)) != 0)
+            {
+                if(!rg_central_neighbor_fresh((u8)(i + 1U)))
+                {
+                    descendantsFresh = FALSE;
+                }
+            }
+        }
+        if(descendantsFresh)
+        {
+            s_centralTakeoverHold--;
+        }
+        if(s_centralTakeoverHold > 0)
+        {
+            active = 0;
+            for(tx = 0; tx < NW_RG_CENTRAL_MAX_NODES; tx++)
+            {
+                for(dst = 0; dst < NW_RG_CENTRAL_MAX_NODES; dst++)
+                {
+                    if(s_centralApplied[tx][dst] != 0)
+                    {
+                        active++;
+                    }
+                }
+            }
+            memcpy(s_centralPending, s_centralApplied, sizeof(s_centralPending));
+            s_centralPendingEpoch = ++s_centralEpochSeq;
+            if(s_centralPendingEpoch == 0)
+            {
+                s_centralPendingEpoch = ++s_centralEpochSeq;
+            }
+            s_centralPendingValid = 1;
+            s_centralPendingHold = 1;
+            return;
+        }
+    }
+
     for(tx = 1; tx <= NW_RG_CENTRAL_MAX_NODES; tx++)
     {
         for(dst = 1; dst <= NW_RG_CENTRAL_MAX_NODES; dst++)
@@ -4564,9 +4672,9 @@ static void rg_central_compute_pending(void)
             u16 demandBytes = 0;
             u8 demandRu = 0;
             BOOL activeLink = FALSE;
+            BOOL feedbackOnlyLink = FALSE;
 
-            if((tx == dst) ||
-               (linkCount >= (u8)NW_RG_CENTRAL_MAX_LINKS))
+            if(tx == dst)
             {
                 continue;
             }
@@ -4577,6 +4685,10 @@ static void rg_central_compute_pending(void)
                 nwNeighborDemandInfo_t *pPeer = &s_neighborDemandInfo[dst - 1];
                 BOOL peerNeedsFb = FALSE;
                 if((oneHopMap & (1UL << (dst - 1))) == 0)
+                {
+                    continue;
+                }
+                if(!rg_central_neighbor_fresh(dst))
                 {
                     continue;
                 }
@@ -4605,13 +4717,21 @@ static void rg_central_compute_pending(void)
                 activeLink = (demandBytes >= NW_RG_FAIR_MIN_FLOW_BYTES) ||
                              ((demandRu != 0) && peerNeedsFb &&
                               (pDemand->fbRuNeed > 0));
+                feedbackOnlyLink = (demandBytes < NW_RG_FAIR_MIN_FLOW_BYTES) &&
+                                   (demandRu != 0) && peerNeedsFb &&
+                                   (pDemand->fbRuNeed > 0);
             }
             else
             {
                 nwNeighborDemandInfo_t *pInfo = &s_neighborDemandInfo[tx - 1];
                 BOOL hasReport;
                 BOOL hasFeedback;
-                if(!pInfo->valid)
+                if(!pInfo->valid || !rg_central_neighbor_fresh(tx))
+                {
+                    continue;
+                }
+                if(((oneHopMap & (1UL << (dst - 1))) != 0) &&
+                   !rg_central_neighbor_fresh(dst))
                 {
                     continue;
                 }
@@ -4627,11 +4747,16 @@ static void rg_central_compute_pending(void)
                 {
                     demandRu = pInfo->fbRu[dst - 1];
                 }
+                /* Keep the receiver-driven feedback target.  Using the
+                 * sender's peerFb to lower the cadence on a direct link
+                 * oscillated between 10 ms and 20 ms and reduced 1->3 AM
+                 * throughput; restore the stable 10 ms feedback cadence. */
                 /* Feedback-only links are real AM links: the MAC uses the
                  * granted RUs for ARQ feedback even though data-RU counters
                  * report used=0.  Keep them active. */
                 activeLink = (demandBytes >= NW_RG_FAIR_MIN_FLOW_BYTES) ||
                              hasFeedback;
+                feedbackOnlyLink = (!hasReport) && hasFeedback;
             }
 
             if(!activeLink)
@@ -4642,10 +4767,16 @@ static void rg_central_compute_pending(void)
             {
                 demandRu = 1;
             }
+            if(linkCount >= (u8)NW_RG_CENTRAL_MAX_LINKS)
+            {
+                overflowLinks++;
+                continue;
+            }
             need[linkCount] = demandRu;
             target[linkCount] = 0;
             linkTx[linkCount] = tx;
             linkDst[linkCount] = dst;
+            linkFeedback[linkCount] = (u8)feedbackOnlyLink;
             linkCount++;
             active++;
         }
@@ -4660,12 +4791,63 @@ static void rg_central_compute_pending(void)
             base = 1;
             extra = 0;
         }
+        memset(nodeLoad, 0, sizeof(nodeLoad));
         for(i = 0; i < linkCount; i++)
         {
-            u8 fair = (u8)(base + ((i < extra) ? 1 : 0));
-            u8 take = (need[i] < fair) ? need[i] : fair;
+            u8 take = (need[i] < base) ? need[i] : base;
             target[i] = take;
             used += take;
+            nodeLoad[linkTx[i] - 1] = (u8)(nodeLoad[linkTx[i] - 1] + take);
+            nodeLoad[linkDst[i] - 1] = (u8)(nodeLoad[linkDst[i] - 1] + take);
+        }
+
+        /* Distribute the equal-share remainder by node load instead of
+         * giving it to the first links in tx/dst scan order.  The old
+         * i < extra rule made node1-adjacent links permanently one RU
+         * larger on chains (e.g. CASE7: nodes 1-4 got 5 RU while nodes
+         * 5-8 got 4 RU).  Pick each extra RU for the link whose two
+         * endpoints currently have the smallest maximum load; this keeps
+         * both directions of an edge in the same plan and avoids node-ID
+         * bias. */
+        while(extra != 0)
+        {
+            u8 best = linkCount;
+            u8 bestMax = 0xFF;
+            u8 bestSum = 0xFF;
+            u8 maxFair = (u8)(base + 1U);
+            for(i = 0; i < linkCount; i++)
+            {
+                u8 txLoad;
+                u8 dstLoad;
+                u8 linkMax;
+                u8 linkSum;
+                if((target[i] >= need[i]) || (target[i] >= maxFair))
+                {
+                    continue;
+                }
+                txLoad = nodeLoad[linkTx[i] - 1];
+                dstLoad = nodeLoad[linkDst[i] - 1];
+                linkMax = (txLoad > dstLoad) ? txLoad : dstLoad;
+                linkSum = (u8)(txLoad + dstLoad);
+                if((linkMax < bestMax) ||
+                   ((linkMax == bestMax) && (linkSum < bestSum)))
+                {
+                    best = i;
+                    bestMax = linkMax;
+                    bestSum = linkSum;
+                }
+            }
+            if(best == linkCount)
+            {
+                break;
+            }
+            target[best] = (u8)(target[best] + 1U);
+            nodeLoad[linkTx[best] - 1] =
+                (u8)(nodeLoad[linkTx[best] - 1] + 1U);
+            nodeLoad[linkDst[best] - 1] =
+                (u8)(nodeLoad[linkDst[best] - 1] + 1U);
+            used++;
+            extra--;
         }
 
         /* Water-fill: redistribute capacity left by low-demand links. */
@@ -4724,35 +4906,69 @@ static void rg_central_compute_pending(void)
             freeMask |= (1ULL << i);
         }
 
-        for(i = 0; i < linkCount; i++)
         {
-            u8 start;
-            u8 stride = 7;
-            u8 got = 0;
-            u8 k;
-            u64 mask = 0;
-
-            if(target[i] == 0)
+            u8 pass;
+            u8 feedbackIndex = 0;
+            /* A 10 ms feedback target means 8 slots in an 80 ms period.
+             * Place pure feedback links first with a feedback-sized stride so
+             * their opportunities stay near the MAC report cadence.  Data
+             * links then fill the remaining RUs. */
+            u8 fbStride = (u8)(((u16)NW_RG_FB_TARGET_MS *
+                                resourceUnitNum) / 80U);
+            if(fbStride < 2U)
             {
-                continue;
+                fbStride = 2U;
             }
-            start = (u8)(((u16)linkTx[i] * 17U + (u16)linkDst[i] * 7U) %
-                         (u8)resourceUnitNum);
-            for(k = 0; (k < resourceUnitNum) && (got < target[i]); k++)
+
+            for(pass = 0; pass < 2U; pass++)
             {
-                u8 idx = (u8)(((u16)start + (u16)k * stride) % resourceUnitNum);
-                if((freeMask & (1ULL << idx)) != 0)
+                for(i = 0; i < linkCount; i++)
                 {
-                    freeMask &= ~(1ULL << idx);
-                    mask |= (1ULL << idx);
-                    got++;
+                    u8 start;
+                    u8 stride = 7;
+                    u8 got = 0;
+                    u8 k;
+                    u64 mask = 0;
+                    BOOL isFeedback = (linkFeedback[i] != 0);
+
+                    if(((isFeedback) && (pass != 0)) ||
+                       ((!isFeedback) && (pass == 0)))
+                    {
+                        continue;
+                    }
+                    if(target[i] == 0)
+                    {
+                        continue;
+                    }
+                    start = (u8)(((u16)linkTx[i] * 17U +
+                                  (u16)linkDst[i] * 7U) %
+                                 (u8)resourceUnitNum);
+                    if(isFeedback)
+                    {
+                        stride = fbStride;
+                        start = (u8)((start + (u16)feedbackIndex * 4U) %
+                                     (u8)resourceUnitNum);
+                        feedbackIndex++;
+                    }
+                    for(k = 0; (k < resourceUnitNum) && (got < target[i]); k++)
+                    {
+                        u8 idx = (u8)(((u16)start + (u16)k * stride) %
+                                      resourceUnitNum);
+                        if((freeMask & (1ULL << idx)) != 0)
+                        {
+                            freeMask &= ~(1ULL << idx);
+                            mask |= (1ULL << idx);
+                            got++;
+                        }
+                    }
+                    s_centralPending[linkTx[i] - 1][linkDst[i] - 1] = mask;
+                    plLog(INF, "FIDBG central link: tx=%u dst=%u need=%u target=%u fb=%u mask=0x%llx\r\n",
+                        (unsigned int)linkTx[i], (unsigned int)linkDst[i],
+                        (unsigned int)need[i], (unsigned int)target[i],
+                        (unsigned int)isFeedback,
+                        (unsigned long long)mask);
                 }
             }
-            s_centralPending[linkTx[i] - 1][linkDst[i] - 1] = mask;
-            plLog(INF, "FIDBG central link: tx=%u dst=%u need=%u target=%u mask=0x%llx\r\n",
-                (unsigned int)linkTx[i], (unsigned int)linkDst[i],
-                (unsigned int)need[i], (unsigned int)target[i],
-                (unsigned long long)mask);
         }
     }
 
@@ -4767,9 +4983,10 @@ static void rg_central_compute_pending(void)
     {
         s_centralPendingHold = 1;
     }
-    plLog(INF, "FIDBG central plan: master=%u epoch=%u active=%u hold=%u\r\n",
+    plLog(INF, "FIDBG central plan: master=%u epoch=%u active=%u overflow=%u hold=%u\r\n",
         (unsigned int)myId, (unsigned int)s_centralPendingEpoch,
-        (unsigned int)active, (unsigned int)s_centralPendingHold);
+        (unsigned int)active, (unsigned int)overflowLinks,
+        (unsigned int)s_centralPendingHold);
 }
 
 static void rg_central_rx_grant(const frameResourceInfos_t* pMsg)
@@ -4886,6 +5103,9 @@ void nw_resource_grant_init(u8 maxNodeNum)
     plLog(INF, "FIDBG rg cfg: adapt=%d ctrlCells=%d targetMs=%d tightMs=%d tightBytes=%d tightWin=%d\r\n",
         (int)NW_RG_AM_UM_ADAPT, (int)NW_RG_FB_CTRL_CELLS, (int)NW_RG_FB_TARGET_MS,
         (int)NW_RG_FB_TIGHT_MS, (int)NW_RG_FB_TIGHT_BYTES, (int)NW_RG_FB_TIGHT_WIN);
+    plLog(INF, "FIDBG sched mode: central=%d networkMax=%u centralMax=%u\r\n",
+        (int)NW_RG_CENTRAL_SCHED, (unsigned int)NW_RG_NETWORK_MAX_NODES,
+        (unsigned int)NW_RG_CENTRAL_MAX_NODES);
 #if NW_RG_AM_UM_ADAPT
     plLog(INF, "FIDBG rg room: ctrlTb=%u fi=%u need=%u arqRoom=%u\r\n",
         (unsigned int)nw_sf_get_ctrl_tb_bytes(6),
@@ -4913,6 +5133,7 @@ void nw_resource_grant_init(u8 maxNodeNum)
         s_centralAppliedValid = 0;
         s_centralPendingHold = 0;
         s_centralCooldown = 0;
+        s_centralTakeoverHold = 0;
         s_centralLoggedEpoch = 0;
         s_centralCoordinatorId = NW_RG_CENTRAL_MASTER_ID;
         s_centralMasterSeen = 0;
@@ -4969,6 +5190,7 @@ static void nw_rg_update_neighbor_demand(const frameResourceInfos_t* pMsg)
     u8 fromIdx;
     u8 i;
     u8 k;
+#if NW_RG_CENTRAL_SCHED
     u8 slot;
     u8 src;
     u8 di;
@@ -4976,6 +5198,7 @@ static void nw_rg_update_neighbor_demand(const frameResourceInfos_t* pMsg)
     u8 dst;
     u16 relaySeq;
     BOOL fromChild;
+#endif
     u8 activeLinks = 0;
     u32 totalBytes = 0;
     u64 offerToMe = 0;
@@ -4992,6 +5215,7 @@ static void nw_rg_update_neighbor_demand(const frameResourceInfos_t* pMsg)
     {
         return;
     }
+#if NW_RG_CENTRAL_SCHED
     if((pMsg->centralMode != 0) &&
        (fromNodeId == s_centralCoordinatorId) &&
        (pMsg->centralMaster == s_centralCoordinatorId))
@@ -5005,9 +5229,11 @@ static void nw_rg_update_neighbor_demand(const frameResourceInfos_t* pMsg)
         s_centralMasterSeen = 1;
         s_centralMasterLastRxPeriod = s_centralPeriodCounter;
     }
+#endif
 
     pInfo = &s_neighborDemandInfo[fromNodeId - 1];
     fromIdx = (u8)(fromNodeId - 1);
+#if NW_RG_CENTRAL_SCHED
     s_neighborFiSeen[fromIdx] = 1;
     s_neighborLastFiPeriod[fromIdx] = s_centralPeriodCounter;
     if(s_neighborParent[fromIdx] != pMsg->centralParent)
@@ -5022,6 +5248,7 @@ static void nw_rg_update_neighbor_demand(const frameResourceInfos_t* pMsg)
     {
         s_centralDescendantMap |= (1UL << fromIdx);
     }
+#endif
     pInfo->valid = 1;
     pInfo->seq = pMsg->demandSeq;
     pInfo->reportMap = pMsg->demandReportMap;
@@ -5085,6 +5312,11 @@ static void nw_rg_update_neighbor_demand(const frameResourceInfos_t* pMsg)
                 continue;
             }
             s_centralDescendantMap |= (1UL << (groupSrc - 1));
+            /* A relayed source is alive only while its parent keeps
+             * forwarding it.  Refresh the same freshness stamp used by the
+             * direct-FI path so relayed demand can expire too. */
+            s_neighborFiSeen[groupSrc - 1U] = 1;
+            s_neighborLastFiPeriod[groupSrc - 1U] = s_centralPeriodCounter;
             pRelayInfo = &s_neighborDemandInfo[groupSrc - 1];
             if(pRelayInfo->valid &&
                ((s16)(relaySeq - pRelayInfo->seq) <= 0))
@@ -5224,8 +5456,20 @@ void nw_resource_grant_fi_rx_hdl(void *msgBody)
     rg_central_rx_grant(&fiLocal);
 #endif
     nw_rg_update_neighbor_demand(&fiLocal);
+    /* Central mode builds the complete RU table from the master plan in
+     * rg_central_apply_pending().  Do not merge distributed ownership state
+     * here; that state is unused by the central allocator and would make the
+     * two scheduler paths share mutable tables unnecessarily. */
+#if NW_RG_CENTRAL_SCHED
+    if(!rg_central_active())
+    {
+        update_resourceAllocateTable(&fiLocal, 0);
+        update_frameInformation(&fiLocal, 0);
+    }
+#else
     update_resourceAllocateTable(&fiLocal, 0);
     update_frameInformation(&fiLocal, 0);
+#endif
 }
 /**
   ****************************************************************************************
@@ -5532,6 +5776,32 @@ static void rg_update_ru_utilization(void)
 }
 
 #if NW_RG_CENTRAL_SCHED
+/* Age out demand snapshots whose direct FI or relayed FI has stopped for
+ * longer than the neighbor timeout.  This is what removes an exited node from
+ * the master plan; the old code only aged demand for fairness scoring and kept
+ * allocating RUs to an offline node indefinitely. */
+static void rg_central_age_neighbors(void)
+{
+    u8 i;
+
+    for(i = 0; i < NW_RG_CENTRAL_MAX_NODES; i++)
+    {
+        if(!s_neighborFiSeen[i])
+        {
+            continue;
+        }
+        if((u16)(s_centralPeriodCounter - s_neighborLastFiPeriod[i]) <=
+           (u16)NW_RG_CENTRAL_NEIGHBOR_TIMEOUT_PERIODS)
+        {
+            continue;
+        }
+        memset(&s_neighborDemandInfo[i], 0, sizeof(s_neighborDemandInfo[i]));
+        s_centralDescendantMap &= ~(1UL << i);
+        s_neighborParent[i] = 0;
+        s_neighborFiSeen[i] = 0;
+    }
+}
+
 static void nw_resource_grant_central_periodic_update(void)
 {
     u8 myId = get_own_node_id();
@@ -5552,13 +5822,12 @@ static void nw_resource_grant_central_periodic_update(void)
             s_centralDescendantMap &= ~(1UL << (oldCoordinator - 1U));
         }
         s_centralCoordinatorId = myId;
+        rg_central_epoch_jump_for_takeover();
+        s_centralTakeoverHold = (s_centralAppliedValid && (s_centralDescendantMap != 0)) ?
+            (u8)NW_RG_CENTRAL_TAKEOVER_HOLD_EPOCHS : 0;
         s_centralPendingValid = 0;
         s_centralCooldown = 0;
         s_centralMasterLastRxPeriod = s_centralPeriodCounter;
-        if(s_centralAppliedValid)
-        {
-            s_centralEpochSeq = s_centralAppliedEpoch;
-        }
         plLog(INF, "FIDBG central coordinator: node=%u take over (backup)\r\n",
             (unsigned int)myId);
     }
@@ -5575,6 +5844,7 @@ static void nw_resource_grant_central_periodic_update(void)
             rg_central_take_coordinator(parent, "parent lost");
         }
     }
+    rg_central_age_neighbors();
 
     rg_update_ru_utilization();
     rg_central_apply_pending();

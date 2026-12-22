@@ -1085,9 +1085,13 @@ do \
 #endif
         u8 myId = get_own_node_id();
         u8 minOnline = get_min_online_node_id();
-        u8 confirmRounds = (minOnline == 0) ? myId : ROOT_RESEL_CONFIRM;
+        /* node N must send NW_L1C_NODE_SEARCH_START exactly N times before it
+           self-elects as root (node2 -> 2 sends, node3 -> 3 sends, ...). The
+           re-election kickoff (nw_research_beacon -> start_find_net) already sent
+           the 1st message, so only (myId - 1) more search rounds remain. */
+        u8 confirmRounds = (minOnline == 0) ? (myId - 1) : ROOT_RESEL_CONFIRM;
 
-        /* re-election uses a shorter search round (1 superframe = 320ms) for a fast confirm window */
+        /* re-election uses a shorter search round for a fast confirm window */
         node_search_w_time_dura = ROOT_RESEL_SEARCH_DURA;
 
         /* not the smallest online node: defer, keep searching */

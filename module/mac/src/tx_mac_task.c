@@ -597,6 +597,9 @@ int moveSdu(SDU_TYPE_E sduType, u32 nodeIdx, u32 sduPriority, u32 maxTxRingBuffS
         txRingBuffer->elem[pos].splittedLen = 0;
         txRingBuffer->elem[pos].release = e_SDU_LOCK;
         memcpy(&txRingBuffer->elem[pos].sdu, sduInfo, sizeof(tDataSduInfo));
+        /* Payload ownership has moved to the TX ring: clear the source RX slot
+         * pointer so the payload is not released twice on offline cleanup. */
+        sduInfo->pucPayload = NULL;
         
         plLog(DBG,"moveSdu sduType %d i-sid %d i-did %d selfId %d i-sn %d sn %d len %d \n", 
              sduType, sduInfo->initSrcID, sduInfo->initDestID, localNodeId,
@@ -1468,21 +1471,8 @@ void rlsPayloadInRxRingBuffer(u32 sduType, rxRingBuffer_t *pRingBuffer)
 
         index = (index + 1) % pRingBuffer->capacity;
     }
-    
-    if(pRingBuffer->elem[pRingBuffer->tail].pucPayload)
-    {
-        osalBlockPutApi((void*)pRingBuffer->elem[pRingBuffer->tail].pucPayload, __func__,__LINE__);
-        pRingBuffer->elem[pRingBuffer->tail].pucPayload = NULL;
-        if(SDU_TYPE_UM_DATA == sduType)
-        {
-            g_txMacSduStatistics.sduStaticsCnt[0].relSduCnt++;
-        }
-        else
-        {
-            g_txMacSduStatistics.sduStaticsCnt[1].relSduCnt++;
-        }
-
-    }
+    /* NOTE: elem[tail] is the free slot (next insertion point), never a valid
+     * element, so it must not be released here. */
     
     return;
     

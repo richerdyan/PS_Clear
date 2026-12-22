@@ -29,10 +29,25 @@
 
 #define TX_MAC_DEBUG_VERBOSE 0
 
-/* Queue a small latency-sensitive payload for the SF1 control PDU.  The
- * control PDU packer puts FI and ARQ feedback first and only then adds this
- * urgent SDU if there is room.  The caller frees the original data payload
- * after this returns 0. */
+/* Queue small latency-sensitive payloads for SF1 control PDUs.  A single
+ * control-buffer slot is not enough for an ICMP burst: every new packet used
+ * to overwrite the previous pending packet.  Keep a small FIFO here and let
+ * fillControlPdu drain several entries per control PDU. */
+#define TX_URGENT_QUEUE_DEPTH   (32)
+#define TX_URGENT_FREE_MAX      (32)
+typedef struct
+{
+    u8* payload;
+    u16 len;
+}txUrgentQueueEntry_t;
+
+static txUrgentQueueEntry_t s_urgentQueue[TX_URGENT_QUEUE_DEPTH];
+static u8  s_urgentQueueHead;
+static u8  s_urgentQueueTail;
+static u8  s_urgentQueueCount;
+static u8* s_urgentToFree[TX_URGENT_FREE_MAX];
+static u8  s_urgentToFreeCount;
+
 int txMacQueueUrgentData(u8 dstNodeId, u8 rlcMode, u8 sduDataPriority,
                          u16 length, u8* pSDU, u8 cipherFlag, u8 cipherInfo,
                          u16 srcSn)
@@ -40,6 +55,9 @@ int txMacQueueUrgentData(u8 dstNodeId, u8 rlcMode, u8 sduDataPriority,
     u8* msg = TX_NULL;
     nwUrgentDataMsg_t* pUrgent;
     u16 total;
+    tx_mac_buff_t* lockBuf = TX_NULL;
+    u32 semSts;
+    BOOL queued = FALSE;
 
     if((pSDU == TX_NULL) || (length == 0) || (length > NW_URGENT_DATA_MAX_LEN))
     {
@@ -64,12 +82,68 @@ int txMacQueueUrgentData(u8 dstNodeId, u8 rlcMode, u8 sduDataPriority,
     pUrgent->dataLen = length;
     memcpy(pUrgent->data, pSDU, length);
 
-    put_ctlmsg_inbuff(NW_URGENT_DATA, msg, total);
+    semSts = ENTER_TX_MAC_BUFF(lockBuf);
+    if((semSts == TX_SUCCESS) &&
+       (s_urgentQueueCount < TX_URGENT_QUEUE_DEPTH))
+    {
+        s_urgentQueue[s_urgentQueueTail].payload = msg;
+        s_urgentQueue[s_urgentQueueTail].len = total;
+        s_urgentQueueTail++;
+        if(s_urgentQueueTail >= TX_URGENT_QUEUE_DEPTH)
+        {
+            s_urgentQueueTail = 0;
+        }
+        s_urgentQueueCount++;
+        queued = TRUE;
+    }
+    if(semSts == TX_SUCCESS)
+    {
+        LEAVE_TX_MAC_BUFF;
+    }
+
+    if(!queued)
+    {
+        /* Let the caller fall back to the normal UM pending queue instead of
+         * silently overwriting an already queued ICMP packet. */
+        osalBlockPutApi((void*)msg, __func__, __LINE__);
+        return -1;
+    }
+
     plLog(INF, "FIDBG urgent ctrl: queued dst=%u len=%u cipher=%u\r\n",
           (unsigned int)dstNodeId, (unsigned int)length, (unsigned int)cipherFlag);
     return 0;
 }
 
+
+/* Return 1 if the urgent-control FIFO holds a pending packet for dstNodeId,
+ * else 0.  Called by the NW resource-grant scheduler to decide whether to
+ * reserve urgent-data RUs for that one-hop link. */
+u8 txMacUrgentActiveTo(u8 dstNodeId)
+{
+    u8 active = 0;
+    u8 i;
+    tx_mac_buff_t* nwMsgBuff = TX_NULL;
+    u32 semSts;
+
+    semSts = ENTER_TX_MAC_BUFF(nwMsgBuff);
+    if(semSts == TX_SUCCESS)
+    {
+        for(i = 0; i < s_urgentQueueCount; i++)
+        {
+            u8 idx = (u8)((s_urgentQueueHead + i) % TX_URGENT_QUEUE_DEPTH);
+            u8* payload = s_urgentQueue[idx].payload;
+            if((payload != TX_NULL) &&
+               (((nwUrgentDataMsg_t*)(payload + 1))->dstNodeId == dstNodeId))
+            {
+                active = 1;
+                break;
+            }
+        }
+        LEAVE_TX_MAC_BUFF;
+    }
+
+    return active;
+}
 #define TX_MAC_DMA_TIMING_PROFILE 0
 // uncomment or add compiling opt if tx mac need to be enabled.
 
@@ -4549,15 +4623,12 @@ void fillBeaconPdu(u8 tbBitmap, u32 maxtbsize, u8* dataBuffer[2])
     
 }
 
-static u8* s_urgentCtrlToFree = TX_NULL;
-
-static void fillUrgentControlSdu(macPduInfo_t* pMacPduInfo, u32* pRemainingLen, u8* pFillSts)
+static void fillUrgentControlSdu(u8 targetNodeId, macPduInfo_t* pMacPduInfo, u32* pRemainingLen, u8* pFillSts)
 {
     u32 capacity = *pRemainingLen;
     u8* payload = TX_NULL;
-    tx_mac_buff_t* nwMsgBuff = (tx_mac_buff_t*)TX_NULL;
+    tx_mac_buff_t* nwMsgBuff = TX_NULL;
     u32 semSts;
-    u8 idx = (u8)(NW_URGENT_DATA - NW_CONFIG_AND_MAGEMENT);
     u8 sduIdx;
     u16 msgLen;
 
@@ -4565,11 +4636,14 @@ static void fillUrgentControlSdu(macPduInfo_t* pMacPduInfo, u32* pRemainingLen, 
     semSts = ENTER_TX_MAC_BUFF(nwMsgBuff);
     if(semSts == TX_SUCCESS)
     {
-        if(nwMsgBuff[idx].valid == 1)
+        if((s_urgentQueueCount > 0) &&
+           (s_urgentToFreeCount < TX_URGENT_FREE_MAX))
         {
-            msgLen = nwMsgBuff[idx].len;
-            payload = nwMsgBuff[idx].sdu;
+            msgLen = s_urgentQueue[s_urgentQueueHead].len;
+            payload = s_urgentQueue[s_urgentQueueHead].payload;
             if((payload != TX_NULL) &&
+               ((targetNodeId == 0) ||
+                (((nwUrgentDataMsg_t*)(payload + 1))->dstNodeId == targetNodeId)) &&
                hasBitsForOneNwSdu(capacity, pMacPduInfo->sduNum, msgLen))
             {
                 sduIdx = pMacPduInfo->sduNum;
@@ -4581,9 +4655,13 @@ static void fillUrgentControlSdu(macPduInfo_t* pMacPduInfo, u32* pRemainingLen, 
                     pMacPduInfo->astMacSduInfo[sduIdx].sduLength = msgLen;
                     pMacPduInfo->astMacSduInfo[sduIdx].sduType = SDU_TYPE_NETWORK;
                     pMacPduInfo->sduNum++;
-                    nwMsgBuff[idx].valid = 0;
-                    nwMsgBuff[idx].sdu = TX_NULL;
-                    s_urgentCtrlToFree = payload;
+                    s_urgentToFree[s_urgentToFreeCount++] = payload;
+                    s_urgentQueueHead++;
+                    if(s_urgentQueueHead >= TX_URGENT_QUEUE_DEPTH)
+                    {
+                        s_urgentQueueHead = 0;
+                    }
+                    s_urgentQueueCount--;
                     plLog(INF, "FIDBG urgent ctrl: send rf=%u sf=%u len=%u\r\n",
                           (unsigned int)tx_info.frame,
                           (unsigned int)tx_info.subframe,
@@ -4604,6 +4682,18 @@ static void fillUrgentControlSdu(macPduInfo_t* pMacPduInfo, u32* pRemainingLen, 
         }
     }
     LEAVE_TX_MAC_BUFF;
+}
+
+static void freeUrgentSduList(void)
+{
+    u8 i;
+
+    for(i = 0; i < s_urgentToFreeCount; i++)
+    {
+        osalBlockPutApi((void*)s_urgentToFree[i], __func__, __LINE__);
+        s_urgentToFree[i] = TX_NULL;
+    }
+    s_urgentToFreeCount = 0;
 }
 
 void fillControlPdu(u8 tbBitmap, u32 maxtbsize, u8* dataBuffer[2], u8 arqOnly)
@@ -4678,7 +4768,20 @@ void fillControlPdu(u8 tbBitmap, u32 maxtbsize, u8* dataBuffer[2], u8 arqOnly)
 
     if((arqOnly == 0) && (fillStatus != 2))
     {
-        fillUrgentControlSdu(&g_macPduInfo[dataBufferId], &remainingLen, &fillStatus);
+        u8 urgentSts = 0;
+
+        do
+        {
+            fillUrgentControlSdu(0, &g_macPduInfo[dataBufferId], &remainingLen, &urgentSts);
+            if(urgentSts == 1)
+            {
+                fillStatus = 1;
+            }
+        } while(urgentSts == 1);
+        if(urgentSts == 2)
+        {
+            fillStatus = 2;
+        }
     }
 
     if (g_macPduInfo[dataBufferId].sduNum == 0)
@@ -4704,11 +4807,7 @@ void fillControlPdu(u8 tbBitmap, u32 maxtbsize, u8* dataBuffer[2], u8 arqOnly)
         pdubuffer->status = PDU_SETED;
         pdubuffer->pdu_size[dataBufferId] = pdu_size;
 #endif // !PC_TEST
-    if(s_urgentCtrlToFree != TX_NULL)
-    {
-        osalBlockPutApi((void*)s_urgentCtrlToFree, __func__, __LINE__);
-        s_urgentCtrlToFree = TX_NULL;
-    }
+    freeUrgentSduList();
 
     }
 }
@@ -4803,6 +4902,23 @@ void fillDataPduUm(u8 tbBitmap, u32 maxtbsize, u8 targetNodeId, u8* dataBuffer[2
             }
         }
 #endif
+        if(tbIdx == 0)
+        {
+            u8 urgentSts = 0;
+
+            do
+            {
+                fillUrgentControlSdu(targetNodeId, &g_macPduInfo[dataBufferId], &remainingLen, &urgentSts);
+                if(urgentSts == 1)
+                {
+                    fillStatus = 1;
+                }
+            } while(urgentSts == 1);
+            if(urgentSts == 2)
+            {
+                fillStatus = 2;
+            }
+        }
         // Set dataSduFlg: if no ARQ feedback/discard SDU, set it to 1
         if (g_macPduInfo[dataBufferId].arqSduCnt == 0)
         {
@@ -4834,7 +4950,8 @@ void fillDataPduUm(u8 tbBitmap, u32 maxtbsize, u8 targetNodeId, u8* dataBuffer[2
         // 5. Fill AM pending SDU
         fillAmPendingListSduIntoPduOpt(targetNodeId, &g_macPduInfo[dataBufferId], &remainingLen, &fillStatus);
         if ((g_macPduInfo[dataBufferId].dataSduCnt == 0) &&
-            (g_macPduInfo[dataBufferId].arqSduCnt == 0))
+            (g_macPduInfo[dataBufferId].arqSduCnt == 0) &&
+            (g_macPduInfo[dataBufferId].sduNum == 0))
         {
             pdu_size[dataBufferId] = 0;
             break;
@@ -4900,6 +5017,7 @@ void fillDataPduUm(u8 tbBitmap, u32 maxtbsize, u8 targetNodeId, u8* dataBuffer[2
 #endif
     // Fill tx_info
     fillTxInfo(pdu_size, triggerOK);
+    freeUrgentSduList();
 
 }
 void fillDataPduAm(u8 tbBitmap, u32 maxtbsize, u8 targetNodeId, u8* dataBuffer[2])
@@ -4975,6 +5093,23 @@ void fillDataPduAm(u8 tbBitmap, u32 maxtbsize, u8 targetNodeId, u8* dataBuffer[2
             }
         }
 #endif
+        if(tbIdx == 0)
+        {
+            u8 urgentSts = 0;
+
+            do
+            {
+                fillUrgentControlSdu(targetNodeId, &g_macPduInfo[dataBufferId], &remainingLen, &urgentSts);
+                if(urgentSts == 1)
+                {
+                    fillStatus = 1;
+                }
+            } while(urgentSts == 1);
+            if(urgentSts == 2)
+            {
+                fillStatus = 2;
+            }
+        }
         // Set dataSduFlg: if no ARQ feedback/discard SDU, set it to 1
         if (g_macPduInfo[dataBufferId].arqSduCnt == 0)
         {
@@ -5080,6 +5215,7 @@ void fillDataPduAm(u8 tbBitmap, u32 maxtbsize, u8 targetNodeId, u8* dataBuffer[2
 #endif
     // Fill tx_info
     fillTxInfo(pdu_size, triggerOK);
+    freeUrgentSduList();
 
 }
 

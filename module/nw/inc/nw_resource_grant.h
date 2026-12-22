@@ -482,6 +482,7 @@ void update_tx_rx_sf_schdl();
 void nw_resource_grant_init(u8 maxNodeNum);
 void nw_resource_grant_fi_rx_hdl(void *msgBody);
 void nw_resource_grant_periodic_update(void);
+void nw_resource_grant_note_master_rx(u8 srcNodeId);
 void nw_resource_grant_update_link_infos(void);
 
 /* Latest demand snapshot received from a one-hop FI sender.  The cache is

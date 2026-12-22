@@ -484,4 +484,6 @@ static inline u32 rx_ring_buffer_free_count(rxRingBuffer_t *pRingBuffer)
 int txMacQueueUrgentData(u8 dstNodeId, u8 rlcMode, u8 sduDataPriority,
                          u16 length, u8* pSDU, u8 cipherFlag, u8 cipherInfo,
                          u16 srcSn);
+/* Return 1 if the urgent-control FIFO holds a pending packet for dstNodeId. */
+u8 txMacUrgentActiveTo(u8 dstNodeId);
 #endif

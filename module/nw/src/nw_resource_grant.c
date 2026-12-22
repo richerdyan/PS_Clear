@@ -19,6 +19,8 @@
 #include "psinterface.h"
 #include "ps_sw_config.h"
 
+extern u8 txMacUrgentActiveTo(u8 dstNodeId);
+
 
 #ifdef __cplusplus
 extern "C" {
@@ -151,6 +153,7 @@ static u16 s_centralLoggedEpoch;
 static u8  s_centralCoordinatorId;
 static u8  s_centralMasterSeen;
 static u16 s_centralMasterLastRxPeriod;
+static volatile u8 s_centralMasterRxActivity;
 static u16 s_centralPeriodCounter;
 static u8  s_neighborParent[MAX_NODE_NUM];
 static u8  s_neighborFiSeen[MAX_NODE_NUM];
@@ -3173,6 +3176,24 @@ static void schedule_fi_control_sf(void)
         }
     }
 #endif
+
+    /* The static SF1 grid already reserves every normal own control cell for
+     * this node.  Leave none of them idle: otherwise an urgent ICMP packet
+     * that misses the FI cell waits a full 80 ms period before it can be sent
+     * again.  FI still occupies only fiFrame; the remaining cells carry
+     * ARQ/urgent control SDUs. */
+    for(k = 0; k < NW_RG_ALLOC_PERIOD_FRAMES; k++)
+    {
+        u8 frameIdx = (u8)((curRf + k) % 32);
+        sf_schdl_t *pSf = &sfSchdlPtr[frameIdx][NW_MESH_SF0_NUM];
+        if((frameIdx != fiFrame) &&
+           (pSf->action == SF_TX_DATA) && (pSf->nodeId == 0xff) &&
+           (rg_sf1_ctrl_role(frameIdx) == 1))
+        {
+            pSf->action = SF_TX_CTRL_DATA;
+            pSf->ctrlKind = 2;
+        }
+    }
 }
 /**
   ****************************************************************************************
@@ -3361,7 +3382,12 @@ static void schedule_fi_control_sf(void)
             }
             for(d = 0; d < NW_RG_CENTRAL_MAX_NODES; d++)
             {
-                if((s_neighborDemandInfo[i].reportMap & (1UL << d)) == 0)
+                BOOL hasReport = (BOOL)((s_neighborDemandInfo[i].reportMap &
+                                         (1UL << d)) != 0);
+                u8 fbInfo = rg_central_fb_pack(s_neighborDemandInfo[i].fbRu[d],
+                                               s_neighborDemandInfo[i].peerFb[d]);
+
+                if(!hasReport && (fbInfo == 0))
                 {
                     continue;
                 }
@@ -3373,12 +3399,13 @@ static void schedule_fi_control_sf(void)
                 fi.relayDemandLinkId[slot] =
                     rg_central_link_id((u8)(i + 1U), (u8)(d + 1U));
                 fi.relayDemandSeq[slot] = s_neighborDemandInfo[i].seq;
-                fi.relayDemandBytes[slot] = s_neighborDemandInfo[i].bytes[d];
-                fi.relayDemandRu[slot] = s_neighborDemandInfo[i].ru[d];
-                fi.relayDemandFbInfo[slot] =
-                    rg_central_fb_pack(s_neighborDemandInfo[i].fbRu[d],
-                                       s_neighborDemandInfo[i].peerFb[d]);
-                fi.relayDemandAge[slot] = s_neighborDemandInfo[i].age[d];
+                fi.relayDemandBytes[slot] =
+                    hasReport ? s_neighborDemandInfo[i].bytes[d] : 0;
+                fi.relayDemandRu[slot] =
+                    hasReport ? s_neighborDemandInfo[i].ru[d] : 0;
+                fi.relayDemandFbInfo[slot] = fbInfo;
+                fi.relayDemandAge[slot] =
+                    hasReport ? s_neighborDemandInfo[i].age[d] : 0;
                 slot++;
             }
         }
@@ -4594,6 +4621,7 @@ static void rg_central_compute_pending(void)
     u32 oneHopMap = get_neighbour_list()->nListFor1HopMap;
     u8 tx, dst;
     u8 active = 0;
+    u8 dataLinkCount = 0;
     u8 linkCount = 0;
     u8 overflowLinks = 0;
     u8 need[NW_RG_CENTRAL_MAX_NODES * NW_RG_CENTRAL_MAX_NODES];
@@ -4607,6 +4635,7 @@ static void rg_central_compute_pending(void)
     u8 used = 0;
     u8 remaining;
     u8 i;
+    u8 k;
     u64 freeMask = 0;
 
     memset(s_centralPending, 0, sizeof(s_centralPending));
@@ -4777,8 +4806,65 @@ static void rg_central_compute_pending(void)
             linkTx[linkCount] = tx;
             linkDst[linkCount] = dst;
             linkFeedback[linkCount] = (u8)feedbackOnlyLink;
+            if(!feedbackOnlyLink)
+            {
+                dataLinkCount++;
+            }
             linkCount++;
             active++;
+        }
+    }
+
+    /* Only reserve urgent data RUs after this master has actually generated
+     * urgent/ICMP traffic.  The previous version allocated them whenever
+     * active==0, which also ran during the idle startup phase of the UM/AM
+     * throughput cases and perturbed their subsequent plans.  "dataLinkCount
+     * == 0" still allows the allocation when only feedback-only links exist,
+     * while normal data cases never enter this path. */
+    if(dataLinkCount == 0)
+    {
+        const u8 urgentDataRu = 16;
+
+        for(dst = 1; dst <= NW_RG_CENTRAL_MAX_NODES; dst++)
+        {
+            if((dst == myId) ||
+               ((oneHopMap & (1UL << (dst - 1U))) == 0) ||
+               (txMacUrgentActiveTo(dst) == 0))
+            {
+                continue;
+            }
+
+            for(k = 0; k < 2U; k++)
+            {
+                u8 uTx = (k == 0U) ? myId : dst;
+                u8 uDst = (k == 0U) ? dst : myId;
+                u8 found = 0;
+
+                for(i = 0; i < linkCount; i++)
+                {
+                    if((linkTx[i] == uTx) && (linkDst[i] == uDst))
+                    {
+                        found = 1;
+                        if(need[i] < urgentDataRu)
+                        {
+                            need[i] = urgentDataRu;
+                        }
+                        linkFeedback[i] = 0;
+                        break;
+                    }
+                }
+                if((found == 0) &&
+                   (linkCount < (u8)NW_RG_CENTRAL_MAX_LINKS))
+                {
+                    need[linkCount] = urgentDataRu;
+                    target[linkCount] = 0;
+                    linkTx[linkCount] = uTx;
+                    linkDst[linkCount] = uDst;
+                    linkFeedback[linkCount] = 0;
+                    linkCount++;
+                    active++;
+                }
+            }
         }
     }
 
@@ -5138,6 +5224,7 @@ void nw_resource_grant_init(u8 maxNodeNum)
         s_centralCoordinatorId = NW_RG_CENTRAL_MASTER_ID;
         s_centralMasterSeen = 0;
         s_centralMasterLastRxPeriod = 0;
+        s_centralMasterRxActivity = 0;
         s_centralPeriodCounter = 0;
         s_centralDescendantMap = 0;
         memset(s_neighborParent, 0, sizeof(s_neighborParent));
@@ -5344,7 +5431,11 @@ static void nw_rg_update_neighbor_demand(const frameResourceInfos_t* pMsg)
                 {
                     continue;
                 }
-                pRelayInfo->reportMap |= (1UL << (dst - 1U));
+                if((pMsg->relayDemandBytes[end] != 0) ||
+                   (pMsg->relayDemandRu[end] != 0))
+                {
+                    pRelayInfo->reportMap |= (1UL << (dst - 1U));
+                }
                 pRelayInfo->bytes[dst - 1U] = pMsg->relayDemandBytes[end];
                 pRelayInfo->ru[dst - 1U] = pMsg->relayDemandRu[end];
                 pRelayInfo->fbRu[dst - 1U] =
@@ -5802,12 +5893,36 @@ static void rg_central_age_neighbors(void)
     }
 }
 
+void nw_resource_grant_note_master_rx(u8 srcNodeId)
+{
+#if NW_RG_CENTRAL_SCHED
+    if((srcNodeId >= 1U) && (srcNodeId <= MAX_NODE_NUM) &&
+       (srcNodeId == s_centralCoordinatorId) &&
+       (srcNodeId != get_own_node_id()))
+    {
+        s_centralMasterRxActivity = 1;
+    }
+#else
+    (void)srcNodeId;
+#endif
+}
+
 static void nw_resource_grant_central_periodic_update(void)
 {
     u8 myId = get_own_node_id();
 
     s_centralPeriodCounter++;
 #if NW_RG_CENTRAL_SCHED
+    /* Any valid decoded PDU from the current coordinator proves the master is
+     * still alive.  FI/control TB can be lost while the master keeps sending
+     * data or beacon traffic; only FI-based liveness caused false backup
+     * takeovers in the AM baseline. */
+    if(s_centralMasterRxActivity != 0)
+    {
+        s_centralMasterRxActivity = 0;
+        s_centralMasterSeen = 1;
+        s_centralMasterLastRxPeriod = s_centralPeriodCounter;
+    }
     if((myId == NW_RG_CENTRAL_BACKUP_ID) &&
        (s_centralCoordinatorId != myId) &&
        (s_centralMasterSeen != 0) &&

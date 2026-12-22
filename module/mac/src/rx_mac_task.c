@@ -19,6 +19,7 @@
 #include   "nw_buffer.h"
 #include   "sysmem.h"
 #include   "nw_access.h"
+#include   "nw_resource_grant.h"
 #include   "mac_rlc_common.h"
 #include   "tx_mac_data_task.h"
 #include   "cipher.h"
@@ -610,6 +611,7 @@ int dmac_networkSduProc_linkMem(u8 srcID,u8 destID,tData_Unit *pstSduDataUnit,u3
 ***************************************************************************************/
 int dmac_networkSduProc_lineMem(u8 srcID,u8 destID,u8 *pSduData,u32 length, u8 frameIdx)
 {
+    nw_resource_grant_note_master_rx(srcID);
     if((pSduData != TX_NULL) && (pSduData[0] == (u8)NW_URGENT_DATA) &&
        (length >= (u32)(1U + sizeof(nwUrgentDataMsg_t))))
     {
@@ -719,6 +721,7 @@ int dmac_networkSduProc_lineMem(u8 srcID,u8 destID,u8 *pSduData,u32 length, u8 f
 
 void dmac_arqSduProc(u8 srcID, u8 destID, tArqSduInfo *pstArqSduInfo)
 {    
+    nw_resource_grant_note_master_rx(srcID);
     u8 arqType = pstArqSduInfo->sduType;
 
     if (arqType == SDU_TYPE_ARQ_FEEDBACK)

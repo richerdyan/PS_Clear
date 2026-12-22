@@ -775,6 +775,28 @@ void  am_dummy_proc_ctrl_tick(AM_REORDER_ITEM_S* pRlcContext);
 void debug_for_loss_sduSn(U8 ucDataType, u16 sduSn);
 void drlc_am_pdu_list_adaptive_flush(DRLC_AM_PDU_LIST_S* pstList, BOOL upload);
 
+/* ARQ feedback report cadence aligns with the NW 10 ms feedback target.
+ * mac_common.h defines the default as 20 ms; this MAC header is included
+ * after mac_common.h by tx_mac_task.c, so override the effective cadence here
+ * without touching the legacy ANSI-encoded header. */
+#ifdef ARQ_RPT_PERIOD_TH_MS
+#undef ARQ_RPT_PERIOD_TH_MS
+#define ARQ_RPT_PERIOD_TH_MS (10)
+#endif
+
+/* Keep the high-frequency per-PDU MAC trace below the default INF module
+ * threshold.  These macros are used by TX/RX MAC for AmF/UmF, ARQ-info and
+ * DMA traces; set the TxMac/RxMac module level to DBG (5) at runtime when the
+ * detailed packet trace is needed. */
+#ifdef TX_MAC_SYS_DBG_LVL
+#undef TX_MAC_SYS_DBG_LVL
+#define TX_MAC_SYS_DBG_LVL DBG
+#endif
+#ifdef RX_MAC_SYS_DBG_LVL
+#undef RX_MAC_SYS_DBG_LVL
+#define RX_MAC_SYS_DBG_LVL DBG
+#endif
+
 
 #ifndef WIN32
 void* rx_rlc_malloc(u16 len);

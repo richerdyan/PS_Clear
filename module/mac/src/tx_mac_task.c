@@ -1520,18 +1520,17 @@ void nbrNodeOfflineRstTxMac(u8 nodeId)
     
     memset(&g_rxAmPendingListBuffers[index], 0, sizeof(g_rxAmPendingListBuffers[index]));
     memset(&g_rxUmPendingListBuffers[index], 0, sizeof(g_rxUmPendingListBuffers[index]));
-    for(j = 0; j < DATA_PRIORITY_LEVEL_MAX; j++)
+    memset(&g_rxAmRelayPendingListBuffers[index], 0, sizeof(g_rxAmRelayPendingListBuffers[index]));
+    memset(&g_rxUmRelayPendingListBuffers[index], 0, sizeof(g_rxUmRelayPendingListBuffers[index]));
+
+    for(j = 0; j < APP_DATA_PRIORITY_LEVEL_MAX; j++)
     {
-        if(j < DATA_PRIORITY_RELAY_LEVEL_0)
-        {
-            rx_ring_buffer_init(&g_rxAmPendingList[i][j], MAC_AM_PENDING_LIST_LEN, &g_rxAmPendingListBuffers[i][j][0]);
-            rx_ring_buffer_init(&g_rxUmPendingList[i][j], MAC_UM_PENDING_LIST_LEN, &g_rxUmPendingListBuffers[i][j][0]);   
-        }
-        else
-        {
-            rx_ring_buffer_init(&g_rxAmPendingList[i][j], MAC_AM_RELAY_PENDING_LIST_LEN, &g_rxAmPendingListBuffers[i][j][0]);
-            rx_ring_buffer_init(&g_rxUmPendingList[i][j], MAC_UM_RELAY_PENDING_LIST_LEN, &g_rxUmPendingListBuffers[i][j][0]);
-        }
+        rx_ring_buffer_init(&g_rxAmPendingList[index][j], MAC_AM_PENDING_LIST_LEN, &g_rxAmPendingListBuffers[index][j][0]);
+        rx_ring_buffer_init(&g_rxUmPendingList[index][j], MAC_UM_PENDING_LIST_LEN, &g_rxUmPendingListBuffers[index][j][0]);
+
+        u8 relayIdx = j + APP_DATA_PRIORITY_LEVEL_MAX;
+        rx_ring_buffer_init(&g_rxAmPendingList[index][relayIdx], MAC_AM_RELAY_PENDING_LIST_LEN, &g_rxAmRelayPendingListBuffers[index][j][0]);
+        rx_ring_buffer_init(&g_rxUmPendingList[index][relayIdx], MAC_UM_RELAY_PENDING_LIST_LEN, &g_rxUmRelayPendingListBuffers[index][j][0]);
     }
 
 

@@ -708,6 +708,7 @@ void AT_Handle_intfDecNetwork_excute(char *pCmdStr, u32 *pNextState)
             //pLocalNodeInfos->netType = networkType;
             default_nw_type = networkType;
             max_node_cnt = networkSize;
+            g_nw_sched_reinit_req = 1;
             switch(networkType){
                 case 1:                  //D2D
                     default_d2d_sf_config  = upDownResRatio;
@@ -752,6 +753,7 @@ void AT_Handle_intfDecNetwork_excute(char *pCmdStr, u32 *pNextState)
             //pLocalNodeInfos->netType = networkType;
             default_nw_type = networkType;
             max_node_cnt = networkSize;
+            g_nw_sched_reinit_req = 1;
             switch(networkType){
                 case 1:                  //D2D
                     default_d2d_sf_config  = upDownResRatio;
@@ -795,6 +797,7 @@ void AT_Handle_intfDecNetwork_excute(char *pCmdStr, u32 *pNextState)
             //pLocalNodeInfos->netType = networkType;
             default_nw_type = networkType;
             max_node_cnt = networkSize;
+            g_nw_sched_reinit_req = 1;
             switch(networkType){
                 case 1:                  //D2D
                     default_d2d_sf_config  = upDownResRatio;
@@ -839,6 +842,7 @@ void AT_Handle_intfDecNetwork_excute(char *pCmdStr, u32 *pNextState)
         //pLocalNodeInfos->netType = networkType;
         default_nw_type = networkType;
         max_node_cnt = networkSize;
+        g_nw_sched_reinit_req = 1;
         switch(networkType){
             case 1:                  //D2D
                 default_d2d_sf_config  = upDownResRatio;

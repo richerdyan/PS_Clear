@@ -117,6 +117,10 @@ void update_rcvWindowAndDelayN2L_measureReport(L1C_NW_MEASUREMENT_REPORT_S * msg
     }
 
     nodeId = msgBody->nodeId;       
+    if((nodeId == 0) || (nodeId > MAX_NODE_NUM))
+    {
+        return;
+    }
 
     /******************Protect read and write conflicts start*************************/
 #ifdef WR_PROTECT

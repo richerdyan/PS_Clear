@@ -4570,6 +4570,56 @@ static void rg_central_apply_pending(void)
             }
         }
     }
+    /* Spatial reuse can place several links on one RU.  The legacy
+     * resourceUnitStatus table has only one owner and the loop above lets a
+     * later remote link overwrite an earlier local TX/RX row.  Restore the
+     * local node's action for every shared RU so update_tx_rx_sf_schdl() still
+     * programs this node's own mask. */
+    {
+        u8 ru;
+        for(ru = 0; (ru < resourceUnitNum) && (ru < MAX_RESOURCE_UNIT_NUM); ru++)
+        {
+            u64 bit = (1ULL << ru);
+            u8 txDst = 0;
+            u8 rxSrc = 0;
+
+            for(d = 0; d < NW_RG_CENTRAL_MAX_NODES; d++)
+            {
+                if(((u8)(d + 1U) != myId) &&
+                   ((s_centralApplied[myId - 1][d] & bit) != 0))
+                {
+                    txDst = (u8)(d + 1U);
+                    break;
+                }
+            }
+            if(txDst == 0)
+            {
+                for(d = 0; d < NW_RG_CENTRAL_MAX_NODES; d++)
+                {
+                    if(((u8)(d + 1U) != myId) &&
+                       ((s_centralApplied[d][myId - 1] & bit) != 0))
+                    {
+                        rxSrc = (u8)(d + 1U);
+                        break;
+                    }
+                }
+            }
+            if(txDst != 0)
+            {
+                frameResourceInfos.resourceUnitStatus[ru].busy = 2;
+                frameResourceInfos.resourceUnitStatus[ru].ptpFlag = 0;
+                frameResourceInfos.resourceUnitStatus[ru].srcNodeId = myId;
+                frameResourceInfos.resourceUnitStatus[ru].dstNodeId = txDst;
+            }
+            else if(rxSrc != 0)
+            {
+                frameResourceInfos.resourceUnitStatus[ru].busy = 2;
+                frameResourceInfos.resourceUnitStatus[ru].ptpFlag = 0;
+                frameResourceInfos.resourceUnitStatus[ru].srcNodeId = rxSrc;
+                frameResourceInfos.resourceUnitStatus[ru].dstNodeId = myId;
+            }
+        }
+    }
     for(d = 0; d < MAX_NODE_NUM; d++)
     {
         update_bandDemand_localNodeBase((u8)(d + 1));
@@ -4611,9 +4661,28 @@ static BOOL rg_central_neighbor_fresh(u8 nodeId)
          (u16)NW_RG_CENTRAL_NEIGHBOR_TIMEOUT_PERIODS));
 }
 
-/* Master computes the complete data-RU plan.  All transmitters share one
- * disjoint RU pool in this one-hop prototype.  A later step relaxes this to a
- * conflict graph for hidden-node reuse. */
+static BOOL rg_central_links_conflict(u8 tx1, u8 dst1, u8 tx2, u8 dst2)
+{
+    if((tx1 == tx2) || (tx1 == dst2) || (dst1 == tx2) || (dst1 == dst2))
+    {
+        return TRUE;
+    }
+    /* The central scheduler uses interferenceRange == maxRange in the
+     * simulation and the one-hop bitmap is the conservative interference
+     * relation.  If the topology entry is unknown, isInterferenceNeighbor()
+     * returns TRUE, which keeps the old disjoint behavior. */
+    if(isInterferenceNeighbor(tx1, tx2) || isInterferenceNeighbor(tx1, dst2) ||
+       isInterferenceNeighbor(dst1, tx2) || isInterferenceNeighbor(dst1, dst2))
+    {
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* Master computes the complete data-RU plan.  Links are grouped into a
+ * conflict graph: non-interfering links share the same RU mask, while
+ * interfering links use disjoint masks.  When every link conflicts the
+ * allocation reduces to the original global-disjoint behavior. */
 static void rg_central_compute_pending(void)
 {
     u8 myId = get_own_node_id();
@@ -4987,72 +5056,292 @@ static void rg_central_compute_pending(void)
             }
         }
 
-        for(i = 0; i < resourceUnitNum; i++)
         {
-            freeMask |= (1ULL << i);
-        }
-
-        {
+            u8 linkColor[NW_RG_CENTRAL_MAX_LINKS];
+            u8 colorNeed[NW_RG_CENTRAL_MAX_LINKS];
+            u8 colorTarget[NW_RG_CENTRAL_MAX_LINKS];
+            u8 colorHasFeedback[NW_RG_CENTRAL_MAX_LINKS];
+            u64 colorMask[NW_RG_CENTRAL_MAX_LINKS];
+            u8 colorCount = 0;
+            u8 c;
             u8 pass;
             u8 feedbackIndex = 0;
-            /* A 10 ms feedback target means 8 slots in an 80 ms period.
-             * Place pure feedback links first with a feedback-sized stride so
-             * their opportunities stay near the MAC report cadence.  Data
-             * links then fill the remaining RUs. */
             u8 fbStride = (u8)(((u16)NW_RG_FB_TARGET_MS *
                                 resourceUnitNum) / 80U);
+
+            memset(linkColor, 0, sizeof(linkColor));
+            memset(colorNeed, 0, sizeof(colorNeed));
+            memset(colorTarget, 0, sizeof(colorTarget));
+            memset(colorHasFeedback, 0, sizeof(colorHasFeedback));
+            memset(colorMask, 0, sizeof(colorMask));
             if(fbStride < 2U)
             {
                 fbStride = 2U;
             }
 
-            for(pass = 0; pass < 2U; pass++)
+            /* Greedy coloring of the link conflict graph. */
+            for(i = 0; i < linkCount; i++)
             {
-                for(i = 0; i < linkCount; i++)
-                {
-                    u8 start;
-                    u8 stride = 7;
-                    u8 got = 0;
-                    u8 k;
-                    u64 mask = 0;
-                    BOOL isFeedback = (linkFeedback[i] != 0);
+                u8 chosen = 0;
+                BOOL assigned = FALSE;
 
-                    if(((isFeedback) && (pass != 0)) ||
-                       ((!isFeedback) && (pass == 0)))
+                for(c = 0; c < colorCount; c++)
+                {
+                    BOOL conflict = FALSE;
+                    for(k = 0; k < i; k++)
                     {
-                        continue;
-                    }
-                    if(target[i] == 0)
-                    {
-                        continue;
-                    }
-                    start = (u8)(((u16)linkTx[i] * 17U +
-                                  (u16)linkDst[i] * 7U) %
-                                 (u8)resourceUnitNum);
-                    if(isFeedback)
-                    {
-                        stride = fbStride;
-                        start = (u8)((start + (u16)feedbackIndex * 4U) %
-                                     (u8)resourceUnitNum);
-                        feedbackIndex++;
-                    }
-                    for(k = 0; (k < resourceUnitNum) && (got < target[i]); k++)
-                    {
-                        u8 idx = (u8)(((u16)start + (u16)k * stride) %
-                                      resourceUnitNum);
-                        if((freeMask & (1ULL << idx)) != 0)
+                        if((linkColor[k] == c) &&
+                           rg_central_links_conflict(linkTx[k], linkDst[k],
+                                                      linkTx[i], linkDst[i]))
                         {
-                            freeMask &= ~(1ULL << idx);
-                            mask |= (1ULL << idx);
-                            got++;
+                            conflict = TRUE;
+                            break;
                         }
                     }
-                    s_centralPending[linkTx[i] - 1][linkDst[i] - 1] = mask;
+                    if(!conflict)
+                    {
+                        chosen = c;
+                        assigned = TRUE;
+                        break;
+                    }
+                }
+                if(!assigned)
+                {
+                    chosen = colorCount;
+                    if(colorCount < (u8)NW_RG_CENTRAL_MAX_LINKS)
+                    {
+                        colorCount++;
+                    }
+                }
+                linkColor[i] = chosen;
+            }
+
+            if((colorCount != 0) && (colorCount < linkCount))
+            {
+                u8 colorUsed = 0;
+                u8 colorRemaining;
+
+                for(i = 0; i < linkCount; i++)
+                {
+                    u8 c = linkColor[i];
+                    if(need[i] > colorNeed[c])
+                    {
+                        colorNeed[c] = need[i];
+                    }
+                    if(linkFeedback[i] != 0)
+                    {
+                        colorHasFeedback[c] = 1;
+                    }
+                }
+
+                /* Allocate the 64-RU pool once per color.  Links inside one
+                 * color reuse the same mask; different colors stay disjoint. */
+                {
+                    u8 colorBase = (u8)(resourceUnitNum / colorCount);
+                    if(colorBase == 0)
+                    {
+                        colorBase = 1;
+                    }
+                    for(c = 0; c < colorCount; c++)
+                    {
+                        u8 take = (colorNeed[c] < colorBase) ?
+                                  colorNeed[c] : colorBase;
+                        colorTarget[c] = take;
+                        colorUsed = (u8)(colorUsed + take);
+                    }
+                    colorRemaining = (u8)(resourceUnitNum - colorUsed);
+                    while(colorRemaining != 0)
+                    {
+                        u8 candidates = 0;
+                        u8 give;
+                        u8 progressed = 0;
+
+                        for(c = 0; c < colorCount; c++)
+                        {
+                            if(colorTarget[c] < colorNeed[c])
+                            {
+                                candidates++;
+                            }
+                        }
+                        if(candidates == 0)
+                        {
+                            break;
+                        }
+                        give = (u8)(colorRemaining / candidates);
+                        if(give == 0)
+                        {
+                            give = 1;
+                        }
+                        for(c = 0; c < colorCount; c++)
+                        {
+                            u8 room;
+                            u8 add;
+                            if(colorTarget[c] >= colorNeed[c])
+                            {
+                                continue;
+                            }
+                            room = (u8)(colorNeed[c] - colorTarget[c]);
+                            add = (room < give) ? room : give;
+                            if(add > colorRemaining)
+                            {
+                                add = colorRemaining;
+                            }
+                            colorTarget[c] = (u8)(colorTarget[c] + add);
+                            colorRemaining = (u8)(colorRemaining - add);
+                            progressed = 1;
+                            if(colorRemaining == 0)
+                            {
+                                break;
+                            }
+                        }
+                        if(!progressed)
+                        {
+                            break;
+                        }
+                    }
+                }
+
+                for(i = 0; i < resourceUnitNum; i++)
+                {
+                    freeMask |= (1ULL << i);
+                }
+
+                for(pass = 0; pass < 2U; pass++)
+                {
+                    for(c = 0; c < colorCount; c++)
+                    {
+                        u8 start;
+                        u8 stride;
+                        u8 got = 0;
+                        u8 rep = 0;
+                        u64 mask = 0;
+                        BOOL isFeedback = (colorHasFeedback[c] != 0);
+
+                        if(((isFeedback) && (pass != 0)) ||
+                           ((!isFeedback) && (pass == 0)))
+                        {
+                            continue;
+                        }
+                        if(colorTarget[c] == 0)
+                        {
+                            continue;
+                        }
+                        for(i = 0; i < linkCount; i++)
+                        {
+                            if(linkColor[i] == c)
+                            {
+                                rep = i;
+                                break;
+                            }
+                        }
+                        start = (u8)(((u16)linkTx[rep] * 17U +
+                                      (u16)linkDst[rep] * 7U) %
+                                     (u8)resourceUnitNum);
+                        /* Data colors use a coprime stride so every color can
+                         * consume its target even when target is even.  A
+                         * stride such as 64/10=6 only reaches one parity class
+                         * and can silently produce an all-zero mask for the
+                         * last color. */
+                        stride = 7;
+                        if(isFeedback)
+                        {
+                            stride = fbStride;
+                            if(colorTarget[c] >
+                               (u8)(resourceUnitNum / fbStride))
+                            {
+                                stride = 7;
+                            }
+                            start = (u8)((start + (u16)feedbackIndex * 4U) %
+                                         (u8)resourceUnitNum);
+                            feedbackIndex++;
+                        }
+                        for(k = 0; (k < resourceUnitNum) && (got < colorTarget[c]); k++)
+                        {
+                            u8 idx = (u8)(((u16)start + (u16)k * stride) %
+                                          resourceUnitNum);
+                            if((freeMask & (1ULL << idx)) != 0)
+                            {
+                                freeMask &= ~(1ULL << idx);
+                                mask |= (1ULL << idx);
+                                got++;
+                            }
+                        }
+                        colorMask[c] = mask;
+                    }
+                }
+
+                for(i = 0; i < linkCount; i++)
+                {
+                    u8 c = linkColor[i];
+                    target[i] = colorTarget[c];
+                    s_centralPending[linkTx[i] - 1][linkDst[i] - 1] =
+                        colorMask[c];
                     plLog(INF, "FIDBG central link: tx=%u dst=%u need=%u target=%u fb=%u mask=0x%llx\r\n",
                         (unsigned int)linkTx[i], (unsigned int)linkDst[i],
                         (unsigned int)need[i], (unsigned int)target[i],
-                        (unsigned int)isFeedback,
-                        (unsigned long long)mask);
+                        (unsigned int)(linkFeedback[i] != 0),
+                        (unsigned long long)colorMask[c]);
+                }
+            }
+            else
+            {
+                for(i = 0; i < resourceUnitNum; i++)
+                {
+                    freeMask |= (1ULL << i);
+                }
+
+                for(pass = 0; pass < 2U; pass++)
+                {
+                    for(i = 0; i < linkCount; i++)
+                    {
+                        u8 start;
+                        u8 stride = 7;
+                        u8 got = 0;
+                        u8 kk;
+                        u64 mask = 0;
+                        BOOL isFeedback = (linkFeedback[i] != 0);
+
+                        if(((isFeedback) && (pass != 0)) ||
+                           ((!isFeedback) && (pass == 0)))
+                        {
+                            continue;
+                        }
+                        if(target[i] == 0)
+                        {
+                            continue;
+                        }
+                        start = (u8)(((u16)linkTx[i] * 17U +
+                                      (u16)linkDst[i] * 7U) %
+                                     (u8)resourceUnitNum);
+                        if(isFeedback)
+                        {
+                            stride = fbStride;
+                            if(target[i] > (u8)(resourceUnitNum / fbStride))
+                            {
+                                stride = 7;
+                            }
+                            start = (u8)((start + (u16)feedbackIndex * 4U) %
+                                         (u8)resourceUnitNum);
+                            feedbackIndex++;
+                        }
+                        for(kk = 0; (kk < resourceUnitNum) && (got < target[i]); kk++)
+                        {
+                            u8 idx = (u8)(((u16)start + (u16)kk * stride) %
+                                          resourceUnitNum);
+                            if((freeMask & (1ULL << idx)) != 0)
+                            {
+                                freeMask &= ~(1ULL << idx);
+                                mask |= (1ULL << idx);
+                                got++;
+                            }
+                        }
+                        s_centralPending[linkTx[i] - 1][linkDst[i] - 1] = mask;
+                        plLog(INF, "FIDBG central link: tx=%u dst=%u need=%u target=%u fb=%u mask=0x%llx\r\n",
+                            (unsigned int)linkTx[i], (unsigned int)linkDst[i],
+                            (unsigned int)need[i], (unsigned int)target[i],
+                            (unsigned int)isFeedback,
+                            (unsigned long long)mask);
+                    }
                 }
             }
         }

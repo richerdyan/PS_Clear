@@ -351,7 +351,9 @@ extern void setLogRefTimestamp(u32 clock_master);
 
 
         sfSchdlPtr[msgbody->temp_id - 1][0].action = SF_RX_BEACON;  //don't detect pss again, only rx beacon        
-        sfSchdlPtr[msgbody->temp_id - 1][1].action = SF_RX_BEACON;
+        // BUGFIX: do NOT write sf1 here. In NW_MESH (NW_MESH_SF0_NUM==1) sf1 is the
+        // control subframe owned by rg_sf1_ctrl_role(), not the child beacon. Writing
+        // SF_RX_BEACON overwrote the center's own control cell (sf1) and corrupted it.
 
         //only the expected node could dispose this message.
         if (myNodeId == msgbody->relay_father_node_id)
@@ -2000,6 +2002,17 @@ do \
         u8 rf = c_rf;
         topo_t* topoPtr = get_topology();
         u8 myNodeId = get_own_node_id(); 
+        {
+            static u8 prev_sf1 = 0xFF;
+            u8 cur_sf1 = get_local_node_infos()->sfAssignMap[2][1].action;
+            if (cur_sf1 != prev_sf1)
+            {
+                plLog(INF, "FIDBG sf1chg: rf=%u sf=%u sf1 %u->%u nodeId=%u\r\n",
+                    (unsigned int)rf, (unsigned int)sf, (unsigned int)prev_sf1,
+                    (unsigned int)cur_sf1, (unsigned int)get_local_node_infos()->sfAssignMap[2][1].nodeId);
+                prev_sf1 = cur_sf1;
+            }
+        }
 
 #ifdef PS_TEST
         if (test_switch)
@@ -2063,21 +2076,28 @@ do \
 #else
         BOOL centralDue = FALSE;
 #endif
+#ifdef DYNAMIC_SF_ALLOC
+        /* Rebuild the schedule when max_node_cnt changed via AT (AT+SCFG
+         * networkSize / AT+intfDecNetwork).  Run on the 80ms period boundary
+         * so the SF0/SF1 ownership grid is not torn down mid-frame. */
+        if (g_nw_sched_reinit_req &&
+            ((rf % NW_RG_ALLOC_PERIOD_FRAMES) == 0) && (sf == 0))
+        {
+            g_nw_sched_reinit_req = 0;
+            nw_resource_grant_init(max_node_cnt);
+        }
+#endif
         /*! Do pre-assignment in every schedule region.*/
         if ((rf % RF_NUM_IN_REGION == 0) &&
             ((sf == 0) || centralDue) &&
             (nw_st > NW_START_NODE_DETECT))
         {
-            // FIDBG: dump the FI activation gates once per region
-            plLog(INF, "FIDBG gate: rf=%u nw_st=%d nw_type=%d MESH=%d rg_period_hit=%d\r\n",
-                rf, nw_st, default_nw_type, NW_MESH, ((rf % NW_RG_ALLOC_PERIOD_FRAMES) == 0));
             if(default_nw_type == NW_MESH)
             {
 #ifdef DYNAMIC_SF_ALLOC
                 if(centralDue)
                 {
                     s_lastCentralAllocRf = rf;
-                    plLog(INF, "FIDBG: call nw_resource_grant_periodic_update (rf=%u)\r\n", rf);
                     nw_resource_grant_periodic_update();  //dynamic FI-based allocation
                 }
 #else

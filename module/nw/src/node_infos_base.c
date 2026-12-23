@@ -45,6 +45,7 @@ routTable_t           routeTable = { 0 };         ///< routeTable: index is for 
 topo_t                topo = { 0 };
 u8                    max_node_cnt = MAX_NODE_NUM;  //6;   //MAX_NODE_NUM;
 u8                    default_nw_type = DEFAULT_NW_TYPE;  //NW_D2D:0x01,NW_STAR:0x02,NW_CHAIN:0x03,NW_MESH:0x04
+u8                    g_nw_sched_reinit_req = 0;
 u8                    default_d2d_sf_config = DEFAULT_D2D_SF_CONFIG;
 u8                    default_star_sf_config = DEFAULT_STAR_SF_CONFIG;
 

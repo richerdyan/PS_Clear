@@ -5790,9 +5790,6 @@ void nw_get_sf_schdl_infos(u8 sfIdx,u8 rfIdx,sf_schdl_t* sf_schdl)
 	        ptr->ctrlKind = 1;
 	        sfSchdlPtr[rfIdx][sfIdx].action = SF_TX_CTRL_DATA;
 	        sfSchdlPtr[rfIdx][sfIdx].ctrlKind = 1;
-	        plLog(INF, "FIDBG fi fallback: rf=%u sf=%u ctrlBytes=%u\r\n",
-	            (unsigned int)rfIdx, (unsigned int)sfIdx,
-	            (unsigned int)get_local_node_infos()->ctrlDataTxByte);
 	    }
 	    else if ((sfSchdlPtr[rfIdx][sfIdx].action == SF_TX_DATA) && (sfSchdlPtr[rfIdx][sfIdx].nodeId == 0xff))
 	    {
@@ -6039,8 +6036,6 @@ void nw_get_sf_schdl_infos(u8 sfIdx,u8 rfIdx,sf_schdl_t* sf_schdl)
         ptr->action = SF_TX_CTRL_DATA;
         ptr->nodeId = 0xff;
         ptr->ctrlKind = 2;
-        plLog(INF, "FIDBG join ctrl expose: rf.sf=%u.%u action=7\r\n",
-            rfIdx, sfIdx);
     }
 
     //plLog(INF, "schdl(infol): rf.sf:%d.%d,action:%d,targetId:%d,sfType:%d \r\n", rfIdx,sfIdx,ptr->action,ptr->nodeId,ptr->sfType);

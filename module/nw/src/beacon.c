@@ -1059,11 +1059,13 @@ u8 nw_beacon_receive_hdl_new(void* sduPtr, u32 length)
 	if(changed)
 	{
 		update_intf_param_infos();
-        #if !defined(DYN_SF_SCHDL) && defined(STATIC_SF_ALLOC)
-		nw_alloc_sf_action_d2d_and_star_with_interfer();
-        #else
+        #if defined(DYN_SF_SCHDL)
         nw_scheduler_init();
-        #endif
+#elif defined(DYNAMIC_SF_ALLOC)
+        nw_resource_grant_init(max_node_cnt);
+#else
+        nw_alloc_sf_action_d2d_and_star_with_interfer();
+#endif
 		plLog(TRC, "ANTI: INTF CHANGED\r\n");
 	}
 	

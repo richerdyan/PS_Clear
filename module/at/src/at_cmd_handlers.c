@@ -1952,6 +1952,7 @@ void AT_process_scfg_params()
                     if(pAT_Scfg_Params_Def->subCommandType == 0){  //subcommand is write
                         //write networkSize
                         max_node_cnt = (u8)pAT_Scfg_Params_Def->commandParams[0];
+                        g_nw_sched_reinit_req = 1;   //rebuild schedule on next period boundary
                         //todo,write networkSize to EEPROM and reset
                     }else{
                         //read networkSize

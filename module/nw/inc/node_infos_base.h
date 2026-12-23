@@ -305,6 +305,7 @@ extern neighborList_t        nList;              ///< list of 1 hop and 2 hop ne
 extern routTable_t           routeTable;         ///< routeTable: index is for destion node, value is for next hop node
 extern topo_t                topo;
 extern u8                    max_node_cnt;       ///< maximum number of nodes supported, set by central node  
+extern u8                    g_nw_sched_reinit_req; ///< set when max_node_cnt changed via AT; NW task rebuilds schedule
 extern u8                    default_nw_type;
 extern u8                    default_d2d_sf_config;
 extern u8                    default_star_sf_config;

@@ -204,7 +204,14 @@ u32 query_1hop_neighbor_map(void)
 
   _NO_INSTRUMENT_   void set_own_node_role(u8 role)
 {
+    u8 myNodeId = get_own_node_id();
+
     localNodeInfos.role = role;
+    if ((myNodeId >= 1) && (myNodeId <= MAX_NODE_NUM))
+    {
+        /* Beacons advertise the topology self record, so keep it in sync. */
+        get_topology()->role[myNodeId - 1] = role;
+    }
 }
 
 
@@ -214,7 +221,14 @@ u32 query_1hop_neighbor_map(void)
 }
   _NO_INSTRUMENT_   void set_own_father_node(u8 fatherNodeId)
 {
+    u8 myNodeId = get_own_node_id();
+
     localNodeInfos.fatherNodeId = fatherNodeId;
+    if ((myNodeId >= 1) && (myNodeId <= MAX_NODE_NUM))
+    {
+        /* Rank selection walks topology.fatherNodeId[], not localNodeInfos. */
+        get_topology()->fatherNodeId[myNodeId - 1] = fatherNodeId;
+    }
 }
 void centra_node_init(void)
 {
@@ -227,8 +241,12 @@ void centra_node_init(void)
     ptr->fatherNodeId = 0;    //no father node
     ptr->layer = 1;
     ptr->role = CENTRA_NODE;    //set role
+    ptr->txTaAdj = 0;          //a (re)elected root starts a new clock reference
+    ptr->updateRefClkEn = 0;
     ptr->schdlInfos.minIntvBetween2CtrlSf = MIN_INTV_BETWEEN_TWO_CTRLSF;
 
+    topoPtr->fatherNodeId[nodeId-1] = 0;
+    topoPtr->taBaseCentra[nodeId-1] = 0;
     topoPtr->role[nodeId-1] = ptr->role;       //set own role in topo
     topoPtr->heartbeat |= (1L<<(nodeId-1));    //set heart beat 
     memcpy(&topoPtr->mac[nodeId-1], get_own_mac_address(), 6);   //set mac address

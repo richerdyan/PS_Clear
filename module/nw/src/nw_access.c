@@ -74,6 +74,7 @@ u8 running_case_mark = 0;
 ra_st  nw_st = NW_INIT;
 bool has_join_network = FALSE;
 u8  rootNodeId = 1;             /* running root id (multi-hop root re-election); init = NVM nodeId==1 */
+static BOOL s_root_reselection_active = FALSE;
 fault_handler_st f_handler_st = NW_NORMAL;
 tx_mac_buff_t pmsg_ctl_buff[TX_MAC_QUE_SIZE-1];
 
@@ -190,6 +191,110 @@ extern void setLogRefTimestamp(u32 clock_master);
         temp->elem.update_count = 0;\
         temp->next = bea_lst;\
         bea_lst = temp;\
+    }
+
+    u32 get_bea_mon_dura(void);
+
+    /* Any valid beacon renews the whole lease.  update_count is kept only as
+     * a diagnostic window counter; it must never delay renewal across a role
+     * change or a gap in beacon reception. */
+    static void nw_beacon_monitor_touch(bea_elem_t* elem)
+    {
+        u32 curr_ticks;
+
+        if ((elem == NULL) || !elem->status)
+            return;
+
+        curr_ticks = osalTimeGet();
+        elem->life_cycle_abort = curr_ticks + BEACON_LIFECYCLE_DURA;
+        if (++elem->update_count >= BEA_RECVS_COUNTS_PER_CYCLE)
+            elem->update_count = 0;
+#ifdef ANTI_INTERFERE
+        bea_mon_ticks = curr_ticks + get_bea_mon_dura();
+#endif
+    }
+
+    /* Monitors describe liveness inside one root/clock epoch.  Stop judging
+     * deadlines while the node is searching or changing role. */
+    static void nw_beacon_monitor_suspend(void)
+    {
+#ifndef ANTI_INTERFERE
+        osalTimerDeactivatee(&bea_mon_tmr);
+#else
+        bea_mon_ticks = 0;
+#endif
+    }
+
+    static BOOL nw_local_is_root(void)
+    {
+        localNodeInfos_t* local = get_local_node_infos();
+
+        return (BOOL)((local->layer == 1U) &&
+                      (local->role == CENTRA_NODE) &&
+                      (local->fatherNodeId == UNASSIGNED_NODE_ID));
+    }
+
+    /* Rebuild the whole monitor table for the new root/clock epoch from the
+     * neighbours that are live in the direct neighbour map, and arm one fresh
+     * lease window.  This both drops stale old-epoch deadlines and avoids a
+     * blind interval waiting for the first beacon to recreate the table. */
+    static void nw_beacon_monitor_rebuild(void)
+    {
+        neighborList_t* nListPtr = get_neighbour_list();
+        topo_t* topoPtr = get_topology();
+        u32 idMap = nListPtr->nListFor1HopMap;
+        u8 father = get_own_father_node();
+        u8 myId = get_own_node_id();
+        u8 i;
+
+        nw_beacon_monitor_suspend();
+        release_bea_list();
+
+        /* topo.connectMap[self] is this node's authoritative one-hop/online
+         * child set (also used by get_ps_status and applications).  Re-sync it
+         * with the live neighbour map when entering the new root epoch. */
+        if ((myId >= 1) && (myId <= MAX_NODE_NUM))
+            topoPtr->connectMap[myId - 1] = nListPtr->nListFor1HopMap;
+
+        if ((father >= 1) && (father <= MAX_NODE_NUM) &&
+            (nw_st == NW_BE_RUNNING))
+            idMap |= (1UL << (father - 1));
+#ifdef ANTI_INTERFERE
+        if ((nw_st == NW_BE_RUNNING) && !nw_local_is_root() &&
+            (father >= 1) && (father <= MAX_NODE_NUM))
+            idMap &= (1UL << (father - 1));
+#endif
+
+        for (i = 0; i < MAX_NODE_NUM; i++)
+        {
+            void* bea_mon = NULL;
+            u32 status;
+            if ((idMap & (1UL << i)) == 0)
+                continue;
+            status = osalBlockGetApi(&bea_mon, SDU_BLOCK, sizeof(bea_mon_list),
+                                     0, __func__, __LINE__);
+            if ((TX_SUCCESS == status) && (TX_NULL != bea_mon))
+            {
+                INSERT_NEW_BEA_INFO(i + 1, bea_mon);
+            }
+            else
+            {
+                plLog(ERR, "MeshSync: rebuild monitor for node %d failed (%u)\n",
+                      i + 1, status);
+                break;
+            }
+        }
+
+        if (bea_lst != NULL)
+        {
+            u32 t = get_bea_mon_dura();
+#ifndef ANTI_INTERFERE
+            u32 s = TMR_MIN_TIME;
+            NW_RUN_TIMER(bea_mon_tmr, t < s ? s : t);
+#else
+            bea_mon_ticks = osalTimeGet() + t;
+#endif
+        }
     }
 
     /// <summary>b-
@@ -926,7 +1031,7 @@ do \
                 {
                     s8 rank = cal_clk_rank(m + 1);  /* hop count to root; -1 = unreachable/loop */
                     s8 rssi = hop_1->rssiN2L;
-                    if (rank >= 0)
+                    if ((rank >= 0) && ((u32)(rank + 1) < (u32)NW_MESH_MAX_LAYER))
                     {
                         /* multi-hop: prefer reachable & closer-to-root father; rssi as tie-break */
                         if ((father_id == UNASSIGNED_NODE_ID) ||
@@ -938,9 +1043,11 @@ do \
                             father_id = (m + 1);
                         }
                     }
-                    else if ((fallback_id == UNASSIGNED_NODE_ID) || (rssi > fallback_rssi))
+                    else if ((rank < 0) &&
+                             ((fallback_id == UNASSIGNED_NODE_ID) || (rssi > fallback_rssi)))
                     {
-                        /* no reachable-root candidate: keep best-rssi as fallback */
+                        /* Non-mesh modes keep their legacy RSSI fallback.  Mesh modes
+                         * must not join an unknown/unrooted clock source. */
                         fallback_rssi = rssi;
                         fallback_id = (m + 1);
                     }
@@ -949,6 +1056,12 @@ do \
             }
             if (father_id == UNASSIGNED_NODE_ID)
             {
+                if ((default_nw_type != NW_D2D) && (default_nw_type != NW_STAR))
+                {
+                    plLog(ERR, "MeshSync: select_father none reachable (maxLayer=%d connMap=0x%x)\n",
+                          NW_MESH_MAX_LAYER, connectMap);
+                    return UNASSIGNED_NODE_ID;
+                }
                 father_id = fallback_id;  /* no reachable candidate, best-rssi fallback */
                 plLog(INF, "MeshSync: select_father fallback id=%d (no reachable-root cand)\n", father_id);
             }
@@ -1069,13 +1182,20 @@ do \
     /// </summary>
     /// <param name=""></param>
     u8 search_count = 0;
-    /* multi-hop: smallest online node id (bit0=node1); 0 = no online node known */
+    /* multi-hop: smallest node that is provably alive in our own neighbourhood.
+     * topology.heartbeat also carries nodes relayed by neighbours and must not
+     * decide an election after the old root has died. */
     static u8 get_min_online_node_id(void)
     {
-        u32 hb = get_topology()->heartbeat;
+        u8 myId = get_own_node_id();
+        u32 live = get_neighbour_list()->nListFor1HopMap;
+
+        if ((myId >= 1) && (myId <= MAX_NODE_NUM))
+            live |= (1UL << (myId - 1));
+
         for (u8 i = 1; i <= MAX_NODE_NUM; i++)
         {
-            if (hb & (1UL << (i - 1)))
+            if (live & (1UL << (i - 1)))
                 return i;
         }
         return 0;
@@ -1094,6 +1214,8 @@ do \
 
     void nw_node_search_expire(void)
     {
+        BOOL root_resel = (nw_st == NW_WAIT_ROOT_RESEL);
+        topo_t* topoPtr = get_topology();
 #ifdef PC_TEST
         u8 ownNodeId = get_own_node_id();
 #endif
@@ -1120,7 +1242,8 @@ do \
         {
             plLog(INF, "MeshSync: root resel defer minOnline=%d myId=%d\n", minOnline, myId);
             nw_st = NW_L1C_READY;
-            start_find_net(ALL_NODES_LOST);
+            if ((NW_OK == start_find_net(ALL_NODES_LOST)) && root_resel)
+                nw_st = NW_WAIT_ROOT_RESEL;
             return;
         }
 
@@ -1129,7 +1252,7 @@ do \
         {
 #ifdef PC_TEST
             if(   ((default_nw_type == NW_D2D) || (default_nw_type == NW_STAR)  || (default_nw_type == NW_MESH) || (default_nw_type == NW_MESH_D2D)) 
-               && (ownNodeId != 1))
+               && !nw_local_is_root() && !s_root_reselection_active)
             {
                 search_count = 0;
             }
@@ -1156,13 +1279,22 @@ do \
             start_find_net(NORMAL_RESET);
             }
     #else
-            start_find_net(ALL_NODES_LOST);
+            if ((NW_OK == start_find_net(ALL_NODES_LOST)) && root_resel)
+                nw_st = NW_WAIT_ROOT_RESEL;
             //start_find_net(NORMAL_RESET);
     #endif
             return;
         }
         else
         {
+            s_root_reselection_active = FALSE;
+            rootNodeId = myId;
+            nw_beacon_monitor_suspend();
+            /* topology.heartbeat may still contain nodes relayed by the lost
+             * branch.  A new root must only advertise itself and its currently
+             * live direct neighbours; otherwise an old smaller root can be
+             * resurrected and immediately trigger the dual-root downgrade. */
+            topoPtr->heartbeat &= get_neighbour_list()->nListFor1HopMap;
 #ifdef PC_TEST  
             count = 0;
             centra_node_init();
@@ -1189,7 +1321,6 @@ do \
 #else
             /* multi-hop root re-election: the min online node self-elects as the new root. */
             plLog(INF, "MeshSync: root resel node %d self-elects as root\n", myId);
-            rootNodeId = myId;
             deactive_all_nw_timers();   /* stop search timers + set nw_st = NW_L1C_READY */
             count = 0;
             centra_node_init();
@@ -1210,6 +1341,10 @@ do \
             create_network();
             calcNextMomentOfSysClkAdj(0);
 #endif
+            /* create_network() has set NW_CENTRAL_SENDING_BEACON.  The child
+             * neighbours are still in nList; give them a fresh full lease in
+             * the new root epoch and re-arm the monitor timer. */
+            nw_beacon_monitor_rebuild();
         }
     }
 
@@ -1234,10 +1369,79 @@ do \
                 set_own_node_role(LEAF_NODE);
                 rootNodeId = k;
                 nw_st = NW_L1C_READY;
+                nw_beacon_monitor_suspend();
                 start_find_net(ALL_NODES_LOST);
                 return;
             }
         }
+    }
+
+    static u8 nw_clock_root_id(u8 node)
+    {
+        topo_t* topoPtr = get_topology();
+        u32 visited = 0;
+
+        while ((node >= 1) && (node <= MAX_NODE_NUM))
+        {
+            u32 bit = (1UL << (node - 1));
+            u8 father;
+
+            if (((topoPtr->heartbeat & bit) == 0) || (visited & bit))
+                return UNASSIGNED_NODE_ID;
+            visited |= bit;
+
+            father = topoPtr->fatherNodeId[node - 1];
+            if (father == UNASSIGNED_NODE_ID)
+            {
+                return (topoPtr->role[node - 1] == CENTRA_NODE) ?
+                    node : UNASSIGNED_NODE_ID;
+            }
+            if ((father > MAX_NODE_NUM) || (father == node))
+                return UNASSIGNED_NODE_ID;
+            node = father;
+        }
+        return UNASSIGNED_NODE_ID;
+    }
+
+    /* A root change makes the same physical tree one hop shallower: the old
+     * root's child becomes a layer-1 root and every surviving descendant moves
+     * up one layer.  Beacons carry the father chain, so re-derive the local
+     * layer after topology updates instead of leaving the old join-time value. */
+    void nw_mesh_refresh_local_layer(void)
+    {
+        localNodeInfos_t* local = get_local_node_infos();
+        u8 myId = get_own_node_id();
+        s8 rank;
+        u8 expected;
+        u8 rootId;
+        BOOL epochChanged = FALSE;
+
+        if ((default_nw_type != NW_MESH) && (default_nw_type != NW_MESH_D2D) &&
+            (default_nw_type != NW_CHAIN))
+            return;
+        if ((nw_st != NW_BE_RUNNING) || (myId < 1) || (myId > MAX_NODE_NUM))
+            return;
+
+        rank = cal_clk_rank(myId);
+        if (rank < 0)
+            return;
+        rootId = nw_clock_root_id(myId);
+        if ((rootId != UNASSIGNED_NODE_ID) && (rootNodeId != rootId))
+        {
+            plLog(INF, "MeshSync: root changed %u -> %u\n", rootNodeId, rootId);
+            rootNodeId = rootId;
+            epochChanged = TRUE;
+        }
+        expected = (u8)rank + 1U;
+        if ((expected <= (u32)NW_MESH_MAX_LAYER) && (local->layer != expected))
+        {
+            plLog(INF, "MeshSync: local layer refreshed %u -> %u after root change\n",
+                  local->layer, expected);
+            local->layer = expected;
+            epochChanged = TRUE;
+        }
+        if (epochChanged)
+            nw_beacon_monitor_rebuild();
     }
 
     /// <summary>
@@ -1249,7 +1453,16 @@ do \
         //start to get the available father and send access request to network 
         plLog(INF, "nw_beacon_recv_expired\r\n");
         //start to join the NW process.
-        start_join_nw();
+        if (NW_OK != start_join_nw())
+        {
+            plLog(ERR, "MeshSync: no reachable father in beacon window, restart search\n");
+            nw_st = NW_L1C_READY;
+            if (NW_OK == start_find_net(ALL_NODES_LOST))
+            {
+                if (s_root_reselection_active)
+                    nw_st = NW_WAIT_ROOT_RESEL;
+            }
+        }
     }
     
 
@@ -1337,6 +1550,8 @@ do \
     /// <param name="msgbody">node info in which payload delivered </param>
     void    nw_nodeinfo_recv_hdl(L1C_NW_NODE_INFO_MSG_S* msgbody)
     {
+        BOOL root_resel = (nw_st == NW_WAIT_ROOT_RESEL);
+
         plLog(INF, "nodeifo nw_st %d %d %d \r\n",nw_st,msgbody->cs_type, msgbody->nodenum);
         {
             char ids[96] = {0};
@@ -1359,7 +1574,8 @@ do \
                 return;
             plLog(INF, "fast search\r\n");
             nw_st = NW_L1C_READY;
-            start_find_net(ALL_NODES_LOST);
+            if ((NW_OK == start_find_net(ALL_NODES_LOST)) && root_resel)
+                nw_st = NW_WAIT_ROOT_RESEL;
             return;
         }
 
@@ -1472,6 +1688,27 @@ do \
 			}
 #endif
 
+        if (nw_st == NW_WAIT_ROOT_RESEL)
+        {
+            /* A beacon from a node that now has a valid clock path to a root
+             * means another node has finished (or preserved) the election. */
+            if (cal_clk_rank(bea_id) >= 0)
+            {
+                plLog(INF, "MeshSync: root reselection found clock node %d, try join\n", bea_id);
+                nw_st = NW_W_BEACON;
+                if (NW_OK != start_join_nw())
+                    nw_st = NW_WAIT_ROOT_RESEL;
+                else
+                {
+                    /* Leaving WAIT_ROOT_RESEL for a join: the election-round
+                     * timer must not fire while we are joining.  The normal
+                     * NW_W_BEACON path deactivates it in the same way. */
+                    osalTimerDeactivatee(&node_search_tmr);
+                    return;
+                }
+            }
+        }
+
         if (nw_st == NW_W_BEACON)
         {
 #ifndef ANTI_INTERFERE       
@@ -1487,7 +1724,7 @@ do \
             }
 #else
 //start to check whether its central node and then start network access process.
-            if (bea_id==1) //its central node.
+            if (cal_clk_rank(bea_id) >= 0) //a reachable clock parent, not just node1
             {
             //start to send network access request.
                 //to stop the node_search tmr;
@@ -1500,7 +1737,7 @@ do \
 #ifndef ANTI_INTERFERE      
         if ((NW_BE_RUNNING == nw_st) || (NW_CENTRAL_SENDING_BEACON == nw_st))
 #else
-        if (((NW_BE_RUNNING == nw_st) && (bea_id ==1)) // to monitor central node.
+        if (((NW_BE_RUNNING == nw_st) && (bea_id == get_own_father_node())) // monitor our clock parent
              || (NW_CENTRAL_SENDING_BEACON == nw_st)) // to recv leaf-nodes
 #endif
         {
@@ -1508,19 +1745,11 @@ do \
             bea_elem_t* elem = find_bea_info(bea_id);
             if (elem && elem->status == true)
             {
-                if (++elem->update_count >= BEA_RECVS_COUNTS_PER_CYCLE)
-                {
-                    u32 curr_ticks = osalTimeGet();
-                    elem->life_cycle_abort = curr_ticks + BEACON_LIFECYCLE_DURA;
-                    elem->update_count = 0;
+                nw_beacon_monitor_touch(elem);
 #ifdef ANTI_INTERFERE                   
-                    //check the link to get the latest monitor duration.
-                    //not to use timer mechanism to mointor nodes alive.
-                    u32 new_dura = get_bea_mon_dura();
-                    bea_mon_ticks = curr_ticks + new_dura;
-                    return;
+                //bea_mon_ticks is renewed by nw_beacon_monitor_touch().
+                return;
 #endif                  
-                }
             }
             else if (elem == NULL)
             {
@@ -1560,9 +1789,68 @@ do \
         }
     }
 
+    /* Restart the search as a root-election round, keeping the election timer
+     * separate from the normal join-confirmation timers. */
+    static void nw_enter_root_reselection(void)
+    {
+        u8 myId = get_own_node_id();
+        localNodeInfos_t* local = get_local_node_infos();
+        topo_t* topoPtr = get_topology();
+        extern u8 join_cnf_count;
+        extern u8 search_count;
+
+        if (s_root_reselection_active)
+        {
+            plLog(INF, "MeshSync: root reselection already active myId=%d\n", myId);
+            return;
+        }
+
+        plLog(INF, "MeshSync: root reselection start myId=%d oldFather=%d\n",
+              myId, local->fatherNodeId);
+        deactive_all_nw_timers();
+        nw_beacon_monitor_suspend();
+
+        if ((myId >= 1) && (myId <= MAX_NODE_NUM))
+            topoPtr->heartbeat &= ~(1UL << (myId - 1));
+        set_own_father_node(UNASSIGNED_NODE_ID);
+        set_own_node_role(LEAF_NODE);
+        local->layer = 0;
+        local->txTaAdj = 0;
+        local->updateRefClkEn = 0;
+
+        search_count = 0;
+        join_cnf_count = 0;
+        node_search_w_time_dura = ROOT_RESEL_SEARCH_DURA;
+        s_root_reselection_active = TRUE;
+        nw_st = NW_L1C_READY;
+        if (NW_OK == start_find_net(ALL_NODES_LOST))
+            nw_st = NW_WAIT_ROOT_RESEL;
+    }
+
     void nw_research_beacon(u32 id_list, reset_cause rea)
     {
         //decide to start either cell search process or join network process upon rese_casue
+        topo_t* tptr = get_topology();
+        u8 local = get_own_node_id();
+        u8 father = ((local >= 1) && (local <= MAX_NODE_NUM)) ?
+                    tptr->fatherNodeId[local - 1] : UNASSIGNED_NODE_ID;
+        BOOL fatherLost = (BOOL)((father >= 1) && (father <= MAX_NODE_NUM) &&
+                                 (id_list & (1UL << (father - 1))));
+
+        /* In a multi-hop mesh the loss of our parent clock must enter the
+         * root-election/search path.  The old father_lost_dispose path only
+         * swaps to another already-running father and can never elect node2
+         * when node1 (the root) disappears. */
+        if (!nw_local_is_root() &&
+            (default_nw_type != NW_D2D) && (default_nw_type != NW_STAR) &&
+            ((ALL_NODES_LOST == rea) || fatherLost))
+        {
+            plLog(INF, "MeshSync: clock path lost idList=0x%x cause=%d father=%d -> election\n",
+                  id_list, rea, father);
+            nw_enter_root_reselection();
+            return;
+        }
+
         if ( ALL_NODES_LOST == rea)
         {
             extern u8 join_cnf_count;
@@ -1574,11 +1862,7 @@ do \
         else
         {
             //check whether its father lost.
-            topo_t* tptr = get_topology();
-            u8 local = get_own_node_id();
-            u8 father = tptr->fatherNodeId[local - 1];
-            
-            if (id_list & (1 << (father - 1)))
+            if (fatherLost)
             {
                 //father lost ,then start to find new father locally.
                 if (NW_OK == father_lost_dispose(local))
@@ -1588,7 +1872,6 @@ do \
                     plLog(INF,"run father timer\n");
                     //update local routers.
                     extern void estab_router(u32 conn_map[], u8 src);
-                    topo_t* tptr = get_topology();
                     estab_router(tptr->connectMap,local);
 
                 }
@@ -1703,6 +1986,38 @@ do \
         }
         return  bea_bits;
     }
+
+    static void nw_clear_lost_nodes(u32 id_lst)
+    {
+        topo_t* topoPtr = get_topology();
+        neighborList_t* nListPtr = get_neighbour_list();
+        u8 i;
+
+        for (i = 0; i < MAX_NODE_NUM; i++)
+        {
+            u32 bit = (1UL << i);
+            if ((id_lst & bit) == 0)
+                continue;
+
+            memset(&nListPtr->node1Hop[i], 0, sizeof(nNodefor1Hop_t));
+            nListPtr->node1Hop[i].heartBeatTim = 0xffff;
+
+            topoPtr->heartbeat &= ~bit;
+            /* Keep the last heartbeat timestamp.  The topology receive path in
+             * this tree compares a relayed row against that stored timestamp;
+             * resetting it to 0xffff would let a child's cached copy of the
+             * dead root be accepted again and re-create the old root record. */
+            topoPtr->connectMap[i] = 0;
+            memset(&topoPtr->topoEle[i][0], 0, sizeof(topoPtr->topoEle[i]));
+            topoPtr->fatherNodeId[i] = 0;
+            topoPtr->role[i] = 0;
+            topoPtr->payloadLvl[i] = 0;
+            topoPtr->taBaseCentra[i] = 0;
+            plLog(INF,"id-%d lost and cleared\n",i+1);
+            plLog(INF, "MeshSync: lost node %d removed from topology\n", i + 1);
+        }
+    }
+
     u32 bea_mon_tmr_handle(void)
     {
         u32 id_lst = 0;
@@ -1712,8 +2027,8 @@ do \
         topo_t* topoPtr = get_topology();
         //below update the info of related node.
         u8  id = get_own_node_id();
-        topoPtr->connectMap[id - 1] &= ~id_lst;
         get_neighbour_list()->nListFor1HopMap &= ~id_lst;
+        topoPtr->connectMap[id - 1] = get_neighbour_list()->nListFor1HopMap;
 		if(id_lst)
 		{
 			topoPtr->updateFlag = 1;  //to make route recalucate.
@@ -1724,19 +2039,18 @@ do \
 			}
 #endif				
 		}
-        for (u8 i = 0;i<=MAX_NODE_NUM; i++)
+        if (id_lst)
         {
-            if ((id_lst >> i) & 0x01)
-            {
-                nNodefor1Hop_t* neigh = get_1_hop_neighbour_infos(i + 1);
-                memset(neigh, 0, sizeof(nNodefor1Hop_t));
-                plLog(INF,"id-%d lost and cleared\n",i+1);
-            }
-        }		
+            nw_clear_lost_nodes(id_lst);
+            topoPtr->updateFlag = 1;
+        }
         //check whether one of the lost sync node is father node.then
         //need to reset nw_st  value
         plLog(TRC, "MON idlst %d fa %d exist %d \n",id_lst,get_father_id(),exist_node);
-        if(id!=1)  // for leaf_nodes
+        /* nodeId is no longer a reliable root indicator: after re-election the
+         * root can be node2 (or any other id).  Only the actual root state is
+         * exempt from the leaf father-loss path. */
+        if(!nw_local_is_root())
         {
             if (exist_node == false)
             {
@@ -1749,7 +2063,8 @@ do \
                 nw_research_beacon(id_lst, exist_node ? ALL_NODES_LOST+1:ALL_NODES_LOST);
             }
         }
-        if(exist_node)
+        if(exist_node && (bea_lst != NULL) &&
+           (nw_st != NW_WAIT_ROOT_RESEL) && !s_root_reselection_active)
         {
             //to calculate the next monitor time duration,and reschedue it.
             u32 t = get_bea_mon_dura();
@@ -2202,6 +2517,15 @@ do \
         {
             update_rcvWindow_rcvMsg2();
             nw_st = NW_BE_RUNNING;  
+            /* Make our own topology record immediately visible in the beacon:
+             * the self entry carries the father/role/TA other nodes use to
+             * rank us as a potential parent. */
+            if ((myNodeId >= 1) && (myNodeId <= MAX_NODE_NUM))
+            {
+                topoPtr->heartbeat |= (1UL << (myNodeId - 1));
+            }
+            s_root_reselection_active = FALSE;
+            nw_beacon_monitor_rebuild();
             plLog(INF, "MeshSync: join success father=%d txTaAdj=%d layer=%d\n",
                   get_own_father_node(), get_local_node_infos()->txTaAdj, get_local_node_infos()->layer);
             join_in_nw_succ();
@@ -2569,7 +2893,9 @@ do \
 		}	
 		if(id == rootNodeId)//master side
 		{	
-			u32 map = get_own_connectMap(1);
+			/* root may be any node id after re-election; read this node's
+			 * own connectivity row rather than the original root1 row. */
+			u32 map = get_own_connectMap(id);
 			if((status == NW_CENTRAL_SENDING_BEACON) && (map>0))
 				return PS_ONLINE;
 			else if (status == NW_CENTRAL_SENDING_BEACON)
@@ -2737,19 +3063,11 @@ void add_to_beacon_monitor_list(u8 id)
 	bea_elem_t* elem = find_bea_info(id);
 	if (elem && elem->status == true)
 	{
-		if (++elem->update_count >= BEA_RECVS_COUNTS_PER_CYCLE)
-		{
-			u32 curr_ticks = osalTimeGet();
-			elem->life_cycle_abort = curr_ticks + BEACON_LIFECYCLE_DURA;
-			elem->update_count = 0;
-#ifdef ANTI_INTERFERE                   
-			//check the link to get the latest monitor duration.
-			//not to use timer mechanism to mointor nodes alive.
-			u32 new_dura = get_bea_mon_dura();
-			bea_mon_ticks = curr_ticks + new_dura;
-			return;
-#endif                  
-		}
+		nw_beacon_monitor_touch(elem);
+#ifdef ANTI_INTERFERE
+		//bea_mon_ticks is renewed by nw_beacon_monitor_touch().
+		return;
+#endif
 	}
 	else if (elem == NULL)
 	{
@@ -2801,7 +3119,7 @@ void nw_rlf_clear(u32       id_lst)
     nNodefor1Hop_t* neigh = TX_NULL;
     //u8 resetFlag = 0;
 
-    if(((id !=1) && (id_lst == 0)) || (default_nw_type == NW_D2D) || (default_nw_type == NW_MESH_D2D))
+    if(((!nw_local_is_root()) && (id_lst == 0)) || (default_nw_type == NW_D2D) || (default_nw_type == NW_MESH_D2D))
     {
         #ifdef ANTI_INTERFERE
         nw_st = NW_IDLE;

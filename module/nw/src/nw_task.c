@@ -312,6 +312,7 @@ void nwTaskEntry(ul32 taskInPara)
 						nw_beacon_monitor_hdl((void*)msg.msgBody, msg.length);
 #endif
                     nw_dual_root_resolve();
+                    nw_mesh_refresh_local_layer();
                     break;
 
                 case RX_NW_JOIN_IN_NW_REQUEST_RX_IND:
@@ -504,5 +505,4 @@ void nwTaskEntry(ul32 taskInPara)
     }
 
 }
-
 

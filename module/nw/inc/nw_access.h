@@ -390,6 +390,7 @@ u8   start_find_net(reset_cause reason);
 /// keeps root, the larger downgrades to leaf and re-joins.
 /// </summary>
 void nw_dual_root_resolve(void);
+void nw_mesh_refresh_local_layer(void);
 
 // only for GTEST test frame to run case.
 void running_case(void);

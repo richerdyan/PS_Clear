@@ -1080,13 +1080,32 @@ do \
         }
         return 0;
     }
+
+    /* States in which node_search_tmr is allowed to drive nw_node_search_expire().
+     * A running node, a node that is joining, and a self-elected root
+     * (NW_CENTRAL_SENDING_BEACON) are not search states: stale timer callbacks
+     * and L1C scan reports must never tear them down. */
+    static BOOL nw_in_search_state(void)
+    {
+        return (BOOL)((nw_st <= NW_W_BEACON) ||
+                      (nw_st == NW_BE_RUNNING_NODE_RESEL) ||
+                      (nw_st == NW_WAIT_ROOT_RESEL));
+    }
+
     void nw_node_search_expire(void)
-    {       
-#ifdef PC_TEST	
+    {
+#ifdef PC_TEST
         u8 ownNodeId = get_own_node_id();
 #endif
         u8 myId = get_own_node_id();
         u8 minOnline = get_min_online_node_id();
+
+        /* A stale node_search_tmr may still fire after the node became a root or
+         * joined the network.  It must never re-run centra_node_init()/create_network()
+         * on an already running/central node. */
+        if (!nw_in_search_state())
+            return;
+
         /* node N must send NW_L1C_NODE_SEARCH_START exactly N times before it
            self-elects as root (node2 -> 2 sends, node3 -> 3 sends, ...). The
            re-election kickoff (nw_research_beacon -> start_find_net) already sent
@@ -1332,6 +1351,12 @@ do \
         //only for fast search
         if(msgbody->cs_type==0 && msgbody->nodenum==0)
         {
+            /* "Nothing found" is only meaningful while we are still searching.
+             * A joining/running node or a self-elected root must ignore it,
+             * otherwise the root is kicked back to NW_L1C_READY and self-elects
+             * again on every node_search_tmr round. */
+            if (!nw_in_search_state())
+                return;
             plLog(INF, "fast search\r\n");
             nw_st = NW_L1C_READY;
             start_find_net(ALL_NODES_LOST);
@@ -1341,10 +1366,16 @@ do \
         //call to establish the recv windows for neighbor nodes
         estab_rcvWindow_nodeInfoMsg(msgbody);
 
-        //by hujianwu 20250731  && fix bug #2368 
+        //by hujianwu 20250731  && fix bug #2368
         if (nw_st >= NW_W_BEACON && nw_st <= NW_BE_RUNNING ) return;
 
-        
+        /* Central (self-elected root) and other non-search states: nodeinfo is
+         * only used for neighbour measurements above, never to re-arm the
+         * search timer or change nw_st. */
+        if (!nw_in_search_state())
+            return;
+
+
         if(nw_st< NW_W_BEACON)
             nw_st = NW_W_BEACON;
         //to reschedule node_search_tmr and update its duration.

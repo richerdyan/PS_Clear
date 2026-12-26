@@ -531,6 +531,7 @@ u8 nw_beacon_receive_hdl(void* sduPtr, u32 length)
             is laster than heartBeatTim in local topo. 
             */
             if(  (A_LATER_THAN_B_SRS(rxSuperf, rxRadiof, rxSubf, recSuperf, recRadiof, recSubf) 
+                  && (heartBeat & (1L<<i)) != 0
                   && (heartBeatTim != 0xffff) && (topoPtr->heartBeatTim[i] != 0xffff) )
               || ((topoPtr->heartBeatTim[i] == 0xffff) && (heartBeat & (1L<<i))) )
             {
@@ -1507,4 +1508,3 @@ void encode_coexist_IE_and_conf(u8* encode)
 
 }
 #endif
-

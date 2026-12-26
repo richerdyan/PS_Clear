@@ -17,6 +17,12 @@
 #define  NW_HARQ_ENABLE
 //#define  WHITE_LIST_ENABLE     
 
+/* Maximum clock layer in a mesh (root=1).  A node at this layer does not admit
+ * children.  Default follows the node-id space. */
+#ifndef NW_MESH_MAX_LAYER
+#define NW_MESH_MAX_LAYER        (CONFIG_MAX_NODE_NUM)
+#endif
+
 #define RAND_M_SF_ALLOC
 
 //#define DYN_SF_SCHDL

@@ -60,25 +60,43 @@ cand_fath_t candidates[MAX_NODE_NUM];
 s8 cal_clk_rank(u8 node)
 {
 	topo_t* tptr = get_topology();
-	u8 father = tptr->fatherNodeId[node - 1];
-	u8 prefather = node;
+	u32 visited = 0;
+	u8 current = node;
 	u8 rank = 0;
-	if (father == node)
+
+	if ((node < 1) || (node > MAX_NODE_NUM))
 		return -1;
-	while ((father != CLOCK_RANK_0))
+
+	while ((current >= 1) && (current <= MAX_NODE_NUM))
 	{
-		prefather = father;
-		father = tptr->fatherNodeId[father - 1];
-		if (prefather == father)
+		u32 bit = (1UL << (current - 1));
+		u8 father;
+
+		/* fatherNodeId[] is zero for both "no father" and an unknown record.
+		 * Only a node heard in a valid beacon may be used as a clock parent. */
+		if ((tptr->heartbeat & bit) == 0)
+			return -1;
+		if (visited & bit)
+			return -1; /* parent chain contains a cycle */
+		visited |= bit;
+
+		father = tptr->fatherNodeId[current - 1];
+		if (father == CLOCK_RANK_0)
+		{
+			/* Only a real root terminates a valid clock path. */
+			return (tptr->role[current - 1] == CENTRA_NODE) ? (s8)rank : -1;
+		}
+
+		if ((father > MAX_NODE_NUM) || (father == current) ||
+			(rank >= (MAX_NODE_NUM - 1)))
 		{
 			return -1;
 		}
-		else
-		{
-			rank++;
-		}
+
+		current = father;
+		rank++;
 	}
-	return rank;
+	return -1;
 }
 
 /// <summary>

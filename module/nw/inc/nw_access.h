@@ -259,11 +259,11 @@ extern bool w_sf7_timing;
 do \
 {\
     u32 status;  \
-    status = osalTimerDeactivatee(&##TIMER); \
+    status = osalTimerDeactivatee(&TIMER); \
     NW_ASSERT(TX_SUCCESS == status); \
-    status = osalTimerChange(&##TIMER, DURA, 0);\
+    status = osalTimerChange(&TIMER, DURA, 0);\
     NW_ASSERT(TX_SUCCESS == status);\
-    status = osalTimerStart(&##TIMER);\
+    status = osalTimerStart(&TIMER);\
     NW_ASSERT(status == TX_SUCCESS);\
 }while(0);
 
@@ -273,7 +273,7 @@ do \
 {\
     u8 i = 0;\
     for(i=0;i<sizeof(reg_tmr)/sizeof(nw_tmr_t);i++) \
-        if (&##a == reg_tmr[i].tmr_addr) \
+        if (&a == reg_tmr[i].tmr_addr) \
         { \
             b = &reg_tmr[i]; break;} \
 } while(0)

@@ -13,6 +13,7 @@
 #include "msg.h"
 #include "ps_sw_config.h"
 #include "nw_access.h"
+#include <limits.h>
 
 
 #include "nw_network_timing_util.h"
@@ -198,6 +199,7 @@ BOOL update_ReferenceClock_rcvMsg2(s16 ta, s16 fatherTaAdj, u8 fatherRank)
 {
     //u8   nodeId;
     s16  refClockAdj;        //adjust amount of reference clock
+    s32  newTaAdj;
     localNodeInfos_t *pLocalNodeInfo;
     BOOL ret = 1;
     //msg_head_struct_t msg = {0};
@@ -205,48 +207,62 @@ BOOL update_ReferenceClock_rcvMsg2(s16 ta, s16 fatherTaAdj, u8 fatherRank)
     //nodeId      = msgBody->nodeid; 
     refClockAdj =  ta;
 
-
-    //judge current status of network layer,only run when in wait MSG2 status
-    if(isNwInWaitMsg2Status()){
-
-      //update txTaAdj,not worry read and write confilct of nodeInfoBase
-      //other module not use read and write this parameter
-      pLocalNodeInfo = get_local_node_infos();
-
-      /* multi-hop sync: local offset + father's cumulated TA to centra.
-         (replaces the old isNwSysClkAdjFrame()-only accumulation, so a 2+ hop
-          node is absolutely aligned to the centra at join time.) */
-      pLocalNodeInfo->txTaAdj = refClockAdj + fatherTaAdj;
-      pLocalNodeInfo->layer   = fatherRank + 1;
-      plLog(INF, "MeshSync: rcvMsg2 ta=%d fatherTaAdj=%d fatherRank=%d -> txTaAdj=%d layer=%d\n",
-            ta, fatherTaAdj, fatherRank, pLocalNodeInfo->txTaAdj, pLocalNodeInfo->layer);
- 
-      pLocalNodeInfo->updateRefClkEn = 1;   //note: add this parameter to localNodeInfos_t structure
-
-      //generate NW_L1C_TA_ADJUST_IND message and send it to L1C
-
-      NW_L1C_TA_ADJUST_IND_MSG_S *msgBodyTa = TX_NULL;
-	  if(TX_SUCCESS == osalBlockGetApi((void**)&msgBodyTa, MSG_BLOCK, sizeof(NW_L1C_TA_ADJUST_IND_MSG_S), 0, __func__, __LINE__))	
-	  {
-        //msgBodyTa->timeAdjust = pLocalNodeInfo->txTaAdj;
-        if(pLocalNodeInfo->txTaAdj == 1){//[PS_SYNC!!! HW WR,not support value 1 to cause SF confusion]
-          msgBodyTa->timeAdjust = 0;
-        }
-        else{
-          msgBodyTa->timeAdjust = pLocalNodeInfo->txTaAdj;
-        }
-        msgBodyTa->targetFrame = pLocalNodeInfo->radioFrame;
-        msgBodyTa->targetSubframe = pLocalNodeInfo->subframe+1;
-        plLog(INF,"TA:%s:srf,rf,sf,target_rf,target_sf(%d,%d,%d,%d,%d),ta,fatherTa,adjust ref_clk(%d,%d,%d)",__FUNCTION__,get_l1c_superframe(),
-                 get_l1c_sfn(),get_l1c_sf(),msgBodyTa->targetFrame,msgBodyTa->targetSubframe,ta,fatherTaAdj,msgBodyTa->timeAdjust);
-
-        ps_SendMsg(NW_TASK_ID, NW_L1C_TA_ADJUST_IND, L1C_TASK_ID, (u32*)msgBodyTa, sizeof(NW_L1C_TA_ADJUST_IND_MSG_S));
-      }else{
-        pLocalNodeInfo->updateRefClkEn = 0;   //send message unsuccessfully, not update Reference clock
-        ret = 0;
-      }       
+    if (!isNwInWaitMsg2Status())
+    {
+        return 0;
     }
-    return  ret;
+
+    if ((fatherRank == 0U) || ((u32)fatherRank >= (u32)NW_MESH_MAX_LAYER))
+    {
+        plLog(ERR, "MeshSync: invalid msg2 fatherRank=%u\n", fatherRank);
+        return 0;
+    }
+
+    newTaAdj = (s32)refClockAdj + (s32)fatherTaAdj;
+    if ((newTaAdj < SHRT_MIN) || (newTaAdj > SHRT_MAX))
+    {
+        plLog(ERR, "MeshSync: msg2 TA overflow ta=%d fatherTaAdj=%d\n",
+              ta, fatherTaAdj);
+        return 0;
+    }
+
+    NW_L1C_TA_ADJUST_IND_MSG_S *msgBodyTa = TX_NULL;
+    if (TX_SUCCESS != osalBlockGetApi((void**)&msgBodyTa, MSG_BLOCK, sizeof(NW_L1C_TA_ADJUST_IND_MSG_S), 0, __func__, __LINE__))
+    {
+        plLog(ERR, "MeshSync: msg2 TA adjust message allocation failed\n");
+        return 0;
+    }
+
+    //update txTaAdj,not worry read and write confilct of nodeInfoBase
+    //other module not use read and write this parameter
+    pLocalNodeInfo = get_local_node_infos();
+
+    /* multi-hop sync: local offset + father's cumulated TA to centra.
+       (replaces the old isNwSysClkAdjFrame()-only accumulation, so a 2+ hop
+        node is absolutely aligned to the centra at join time.) */
+    pLocalNodeInfo->txTaAdj = (s16)newTaAdj;
+    pLocalNodeInfo->layer   = fatherRank + 1;
+    plLog(INF, "MeshSync: rcvMsg2 ta=%d fatherTaAdj=%d fatherRank=%d -> txTaAdj=%d layer=%d\n",
+          ta, fatherTaAdj, fatherRank, pLocalNodeInfo->txTaAdj, pLocalNodeInfo->layer);
+
+    pLocalNodeInfo->updateRefClkEn = 1;   //note: add this parameter to localNodeInfos_t structure
+
+    //generate NW_L1C_TA_ADJUST_IND message and send it to L1C
+
+    //msgBodyTa->timeAdjust = pLocalNodeInfo->txTaAdj;
+    if(pLocalNodeInfo->txTaAdj == 1){//[PS_SYNC!!! HW WR,not support value 1 to cause SF confusion]
+      msgBodyTa->timeAdjust = 0;
+    }
+    else{
+      msgBodyTa->timeAdjust = pLocalNodeInfo->txTaAdj;
+    }
+    msgBodyTa->targetFrame = pLocalNodeInfo->radioFrame;
+    msgBodyTa->targetSubframe = pLocalNodeInfo->subframe+1;
+    plLog(INF,"TA:%s:srf,rf,sf,target_rf,target_sf(%d,%d,%d,%d,%d),ta,fatherTa,adjust ref_clk(%d,%d,%d)",__FUNCTION__,get_l1c_superframe(),
+             get_l1c_sfn(),get_l1c_sf(),msgBodyTa->targetFrame,msgBodyTa->targetSubframe,ta,fatherTaAdj,msgBodyTa->timeAdjust);
+
+    ps_SendMsg(NW_TASK_ID, NW_L1C_TA_ADJUST_IND, L1C_TASK_ID, (u32*)msgBodyTa, sizeof(NW_L1C_TA_ADJUST_IND_MSG_S));
+    return ret;
 }
 
 

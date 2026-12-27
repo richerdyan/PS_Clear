@@ -403,7 +403,7 @@ typedef struct
     u8  reserve;
     u8  rssi;
     u8  noise;
-    s16 rxWinStart;
+    s32 rxWinStart;
 }NODE_INFO;
 
 /*this struct is for message L1C_NW_NODE_INFO_MSG_S*/
@@ -747,6 +747,9 @@ typedef struct node_acc_info
 	u8  nodeid;   //appoint a nodeid to slave
 	u8  reserve[2];
 	u32 rand_value;
+	s16 father_ta_adj;      /* multi-hop sync: father's cumulated TA to centra */
+	u8  father_clock_rank;  /* multi-hop sync: father's layer (root=1, +1 per hop) */
+	u8  reserve3;
 }node_acc_info_t;
 #pragma warning(push)
 #pragma warning(disable:4200)

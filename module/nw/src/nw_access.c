@@ -70,7 +70,7 @@ u32 w_join_cnf_time_dura = JOIN_NW_DURA;
 u32 bea_mon_ticks = 0;  //to check the beacon alive counters
 u8 running_case_mark = 0;
 #define ROOT_RESEL_CONFIRM  (1)   /* multi-hop: confirm-window rounds before the min online node self-elects */
-#define ROOT_RESEL_SEARCH_DURA  (TIME_TO_TICKS(640))   /* multi-hop: re-election search round = 640ms; node N self-elects after ~980ms + (N-1)x640ms */
+#define ROOT_RESEL_SEARCH_DURA  (TIME_TO_TICKS(640))   /* multi-hop: search round = 640ms; isolated cold-start node N self-elects after ~980ms + (N-1)x640ms */
 ra_st  nw_st = NW_INIT;
 bool has_join_network = FALSE;
 u8  rootNodeId = 1;             /* running root id (multi-hop root re-election); init = NVM nodeId==1 */
@@ -463,6 +463,17 @@ extern void setLogRefTimestamp(u32 clock_master);
         //only the expected node could dispose this message.
         if (myNodeId == msgbody->relay_father_node_id)
         {
+            /* A node may relay only after it has joined successfully, and a
+             * node at the configured maximum layer must not extend the chain. */
+            if (((nw_st != NW_BE_RUNNING) && (nw_st != NW_CENTRAL_SENDING_BEACON)) ||
+                (get_local_node_infos()->layer == 0U) ||
+                ((u32)get_local_node_infos()->layer >= (u32)NW_MESH_MAX_LAYER))
+            {
+                plLog(INF, "MeshSync: reject msg3 child=%d local state=%d layer=%d maxLayer=%d\n",
+                      msgbody->temp_id, nw_st, get_local_node_infos()->layer, NW_MESH_MAX_LAYER);
+                return;
+            }
+
             //get TA from neighbour list
             neighborList_t* pNeighborList;
             nNodefor1Hop_t* pNodefor1Hop;
@@ -484,6 +495,8 @@ extern void setLogRefTimestamp(u32 clock_master);
 				cached_join_cnf[msgbody->temp_id - 1].nodeid = msgbody->temp_id;
 				cached_join_cnf[msgbody->temp_id - 1].relay_father_id = myNodeId;
 				cached_join_cnf[msgbody->temp_id - 1].rand_value = msgbody->rand_value;
+				cached_join_cnf[msgbody->temp_id - 1].father_ta_adj = get_local_node_infos()->txTaAdj;
+				cached_join_cnf[msgbody->temp_id - 1].father_clock_rank = get_local_node_infos()->layer;
 				memcpy(cached_join_cnf[msgbody->temp_id -1].acc_node_addr,msgbody->acc_node_addr,MAC_ADDR_LEN);
 				cnf_msg_mon.node_map |= 1<<(msgbody->temp_id-1);
 				cnf_msg_mon.retry[msgbody->temp_id-1] = 0;
@@ -575,9 +588,29 @@ extern void setLogRefTimestamp(u32 clock_master);
     /// </summary>
     /// <param name="msg">message payloads from peer nodes</param>
     //extern int ps_SendMsg(u16 src, u16 msgID, u16 dst, u32* msgBodyPtr, u16 len);
+    /* A join confirm is accepted only when it is the response from the father
+     * selected for this attempt and its layer agrees with the father's clock
+     * path currently known from beacons. */
+    static BOOL mesh_confirm_parent_is_valid(u8 fatherNode, u8 fatherRank)
+    {
+        s8 knownRank;
+
+        if ((fatherNode == UNASSIGNED_NODE_ID) ||
+            (fatherNode != appointed_fater_id))
+            return FALSE;
+        if ((fatherRank == 0U) || ((u32)fatherRank >= (u32)NW_MESH_MAX_LAYER))
+            return FALSE;
+
+        knownRank = cal_clk_rank(fatherNode);
+        if ((knownRank < 0) || ((u8)(knownRank + 1) != fatherRank))
+            return FALSE;
+        return TRUE;
+    }
+
     void nw_join_nw_conf_recv_hdl(nwSduIndMsg_t* msg)
     {
         u8 fatherNode = (u8)(msg->stMacRxhdr.srcID & 0xff);
+        BOOL join_cnf_accepted = FALSE;
 #ifndef ANTI_INTERFERE
         RX_NW_JOIN_IN_NW_CONFIRM_RX_IND_MSG_S* msgbody = (RX_NW_JOIN_IN_NW_CONFIRM_RX_IND_MSG_S *)(msg->aucData + 1); //1:meas: message type size
 #else
@@ -588,45 +621,48 @@ extern void setLogRefTimestamp(u32 clock_master);
 			return;
 #endif		
 
-        if (NW_W_JOIN_IN_NW_CNF == nw_st)
-        {
-#ifndef ANTI_INTERFERE        
-            if (0 == memcmp(msgbody->acc_node_addr, get_own_mac_address(), MAC_ADDR_LEN))
-            {
-                //disposed by the expected peer node.and then configure uplink TA to MAC.
-                //construct message to L1C
-                //msg_head_struct_t* msg = NW_MALLOC(sizeof(msg_head_struct_t));
-                plLog(INF, "ready to update TA\r\n");
-				plLog(INF, "receive conf_msg rand_value:%d,TA:%d,log clock changed,old:%d,master_clk:%d", msgbody->rand_value,msgbody->ta,getLogRefTimestamp(),msgbody->master_clk);
+        if (NW_W_JOIN_IN_NW_CNF != nw_st)
+            return;
 
-                setLogRefTimestamp(msgbody->master_clk + msgbody->offset);
-                
-                //according to the TA in join netowrk conf message to update 1hop neighbours clck,
-                //and send TA indicate to LIC.
-                //and then need to update recv windows on 7th subframe.
-                plLog(INF, "MeshSync: rcv msg2 father=%d father_ta_adj=%d father_rank=%d ta=%d\n",
-                      fatherNode, msgbody->father_ta_adj, msgbody->father_clock_rank, msgbody->ta);
-                set_own_father_node(fatherNode);
-                if (update_ReferenceClock_rcvMsg2(msgbody->ta, msgbody->father_ta_adj, msgbody->father_clock_rank))
-                {
-                    plLog(INF, "SEND TA to LIC\r\n");
-                }
-                else
-                {
-                    plLog(INF, "NOT send to L1C\r\n");
-                }
-                nw_st = NW_W_UPDATE_RECV_WIN_MSG2;
-                //to stop timer.
-                osalTimerDeactivatee(&w_join_nw_cnf_tmr);
-                add_to_beacon_monitor_list(fatherNode);				
-            }
+#ifndef ANTI_INTERFERE        
+        if (0 != memcmp(msgbody->acc_node_addr, get_own_mac_address(), MAC_ADDR_LEN))
+            return;   /* a confirm for another node must not affect our timer */
+
+        plLog(INF, "ready to update TA\r\n");
+        plLog(INF, "receive conf_msg rand_value:%d,TA:%d,log clock changed,old:%d,master_clk:%d", msgbody->rand_value,msgbody->ta,getLogRefTimestamp(),msgbody->master_clk);
+        plLog(INF, "MeshSync: rcv msg2 father=%d father_ta_adj=%d father_rank=%d ta=%d\n",
+              fatherNode, msgbody->father_ta_adj, msgbody->father_clock_rank, msgbody->ta);
+
+        if (!mesh_confirm_parent_is_valid(fatherNode, msgbody->father_clock_rank))
+        {
+            plLog(ERR, "MeshSync: reject msg2 father=%d rank=%d (selected=%d knownRank=%d)\n",
+                  fatherNode, msgbody->father_clock_rank, appointed_fater_id, cal_clk_rank(fatherNode));
+            return;
+        }
+
+        /* Only advance the join state after the reference clock has actually
+         * been updated. */
+        if (update_ReferenceClock_rcvMsg2(msgbody->ta, msgbody->father_ta_adj, msgbody->father_clock_rank))
+        {
+            setLogRefTimestamp(msgbody->master_clk + msgbody->offset);
+            plLog(INF, "SEND TA to LIC\r\n");
+            set_own_father_node(fatherNode);
+            nw_st = NW_W_UPDATE_RECV_WIN_MSG2;
+            //to stop timer.
+            osalTimerDeactivatee(&w_join_nw_cnf_tmr);
+            add_to_beacon_monitor_list(fatherNode);
+            join_cnf_accepted = TRUE;
+        }
+        else
+        {
+            plLog(ERR, "MeshSync: update ref clk from msg2 failed, stay waiting\n");
+        }
 #else
 			u8 i = 0;
 			BOOL find_cnf = FALSE;
 			node_acc_info_t* acc = NULL;
 		   	if(msgbody->node_num)
 		   	{
-		   		
 		       //check slave's own addr or its acc_rand to assure itself join confirm message
 		       	for(i=0;i<msgbody->node_num;i++)
 		       	{
@@ -636,66 +672,61 @@ extern void setLogRefTimestamp(u32 clock_master);
 					{
 						find_cnf = TRUE;
                 		plLog(INF, "ready to update TA\r\n");
-						plLog(ERR, "receive conf_msg rand_value:%d,TA:%d,log clock changed,old:%d,master_clk:%d", acc->rand_value,acc->ta,getLogRefTimestamp(),msgbody->master_clk);
+						plLog(INF, "receive conf_msg rand_value:%d,TA:%d,log clock changed,old:%d,master_clk:%d", acc->rand_value,acc->ta,getLogRefTimestamp(),msgbody->master_clk);
+						plLog(INF, "MeshSync: rcv msg2 father=%d father_ta_adj=%d father_rank=%d ta=%d\n",
+						      fatherNode, acc->father_ta_adj, acc->father_clock_rank, acc->ta);
 
-                		setLogRefTimestamp(msgbody->master_clk + msgbody->offset);
-                		//according to the TA in join netowrk conf message to update 1hop neighbours clck,
-                		//and send TA indicate to LIC.
-                		//and then need to update recv windows on 7th subframe.
-                		set_own_father_node(fatherNode);
-                		if (update_ReferenceClock_rcvMsg2(acc->ta, 0, 0))
+                           if (!mesh_confirm_parent_is_valid(fatherNode, acc->father_clock_rank))
+			            {
+			                plLog(ERR, "MeshSync: reject msg2 father=%d rank=%d (selected=%d knownRank=%d)\n",
+			                      fatherNode, acc->father_clock_rank, appointed_fater_id, cal_clk_rank(fatherNode));
+			                break;
+			            }
+
+                        if (update_ReferenceClock_rcvMsg2(acc->ta, acc->father_ta_adj, acc->father_clock_rank))
                 		{
+                            setLogRefTimestamp(msgbody->master_clk + msgbody->offset);
                     		plLog(INF, "SEND TA to LIC\r\n");
+                            set_own_father_node(fatherNode);
+                            nw_st = NW_W_UPDATE_RECV_WIN_MSG2;
+                            //to stop timer.
+                            osalTimerDeactivatee(&w_join_nw_cnf_tmr);
+                            join_cnf_accepted = TRUE;
+#ifdef COEXIST_OPTI_EN
+							//aovid of not receiving beacon duo to adjust timing, then took this join network cnf as the first beacon recved.
+					            bea_elem_t* elem = find_bea_info(fatherNode);
+					            if (elem && elem->status == true)
+					            {
+					                nw_beacon_monitor_touch(elem);
+					            }
+					            else if (elem == NULL)
+					            {
+					                //to create bea monitor in lists
+					                void* bea_mon = NULL;
+					                u32 status = osalBlockGetApi((void**)&bea_mon, SDU_BLOCK, sizeof(bea_mon_list), 0, __func__,__LINE__);
+					                if ((TX_SUCCESS == status) && (TX_NULL != bea_mon))
+					                {
+					                    plLog(INF, "create bea monitor in lists:%u",fatherNode);
+					                    status = TX_TRUE;
+					                    INSERT_NEW_BEA_INFO(fatherNode, bea_mon);
+					                }
+				                else
+				                {
+				                    plLog(FATAL, "osalByteGet msgBuffPool status:%u", status);
+				                    status = TX_FALSE;
+				                    return;
+				                }
+				            }
+							else
+							{
+								 plLog(ERR, "NOT create monitor list\r\n");
+							}
+#endif
                 		}
                 		else
                 		{
-                    		plLog(INF, "NOT send to L1C\r\n");
+                            plLog(ERR, "MeshSync: update ref clk from msg2 failed, stay waiting\n");
                 		}
-                		nw_st = NW_W_UPDATE_RECV_WIN_MSG2;
-                		//to stop timer.
-                		osalTimerDeactivatee(&w_join_nw_cnf_tmr);
-#ifdef COEXIST_OPTI_EN
-						//aovid of not receiving beacon duo to adjust timing, then took this join network cnf as the first beacon recved.
-			            bea_elem_t* elem = find_bea_info(1);
-			            if (elem && elem->status == true)
-			            {
-			                if (++elem->update_count >= BEA_RECVS_COUNTS_PER_CYCLE)
-			                {
-			                    u32 curr_ticks = osalTimeGet();
-			                    elem->life_cycle_abort = curr_ticks + BEACON_LIFECYCLE_DURA;
-			                    elem->update_count = 0;
-			                 
-			                    //check the link to get the latest monitor duration.
-			                    //not to use timer mechanism to mointor nodes alive.
-			                    extern u32 get_bea_mon_dura(void);
-			                    u32 new_dura = get_bea_mon_dura();
-			                    bea_mon_ticks = curr_ticks + new_dura;
-			                    return;                
-			                }
-			            }
-			            else if (elem == NULL)
-			            {
-			                //to create bea monitor in lists
-			                void* bea_mon = NULL;
-			                u32 status = osalBlockGetApi((void**)&bea_mon, SDU_BLOCK, sizeof(bea_mon_list), 0, __func__,__LINE__);
-			                if ((TX_SUCCESS == status) && (TX_NULL != bea_mon))
-			                {
-			                    plLog(INF, "create bea monitor in lists:%u",1);
-			                    status = TX_TRUE;
-			                    INSERT_NEW_BEA_INFO(1, bea_mon);
-			                }
-			                else
-			                {
-			                    plLog(FATAL, "osalByteGet msgBuffPool status:%u", status);
-			                    status = TX_FALSE;
-			                    return;
-			                }
-			            }
-						else
-						{
-							 plLog(ERR, "NOT create monitor list\r\n");
-						}
-#endif
 						break;
 					}
 					
@@ -710,6 +741,8 @@ extern void setLogRefTimestamp(u32 clock_master);
 		       	plLog(INF, "actually no join cnf message\r\n");
 		   }
 #endif
+        if (join_cnf_accepted)
+        {
             extern  u8 search_count;
             extern  u8  join_cnf_count;
             search_count = 0;
@@ -719,8 +752,6 @@ extern void setLogRefTimestamp(u32 clock_master);
 			sync_with_root_clk();
 #endif
         }
-        else
-            return;
     }
 
     extern OSAL_SEMAPHORE tx_mac_buff_sem;
@@ -1228,11 +1259,16 @@ do \
         if (!nw_in_search_state())
             return;
 
-        /* node N must send NW_L1C_NODE_SEARCH_START exactly N times before it
-           self-elects as root (node2 -> 2 sends, node3 -> 3 sends, ...). The
-           re-election kickoff (nw_research_beacon -> start_find_net) already sent
-           the 1st message, so only (myId - 1) more search rounds remain. */
-        u8 confirmRounds = (minOnline == 0) ? (myId - 1) : ROOT_RESEL_CONFIRM;
+        /* get_min_online_node_id() includes self, so minOnline is never 0.
+           Restore the cold-start stagger while no peer has been heard: node N
+           waits (myId - 1) search rounds before self-electing (node2 one extra
+           round, node3 two).  A runtime root re-election must keep the single
+           ROOT_RESEL_CONFIRM round so the smallest survivor takes over fast. */
+        u32 peerMap = get_neighbour_list()->nListFor1HopMap;
+        if ((myId >= 1) && (myId <= MAX_NODE_NUM))
+            peerMap &= ~(1UL << (myId - 1));
+        u8 confirmRounds = ((!root_resel) && (!s_root_reselection_active) && (peerMap == 0)) ?
+                           (u8)((myId > 1) ? (myId - 1) : 0) : ROOT_RESEL_CONFIRM;
 
         /* re-election uses a shorter search round for a fast confirm window */
         node_search_w_time_dura = ROOT_RESEL_SEARCH_DURA;
@@ -1941,7 +1977,7 @@ do \
             {
                 if (IS_NODE_LOST(curr_tick, iter->elem.life_cycle_abort))
                 {
-                    bea_bits |= 1 << (iter->elem.beaconid - 1);
+                    bea_bits |= (1UL << (iter->elem.beaconid - 1));
                     bea_mon_list* next = iter->next;
                     //todo release the buffer.
                     status = osalBlockPutApi((void *)iter,__func__,__LINE__);
@@ -2807,14 +2843,7 @@ do \
 		if(id_lst)
 		{
 			plLog(INF,"lost and clear %x\n", id_lst);
-	        for (u8 i = 0;i<=MAX_NODE_NUM; i++)
-	        {
-	            if ((id_lst >> i) & 0x01)
-	            {
-	                nNodefor1Hop_t* neigh = get_1_hop_neighbour_infos(i + 1);
-	                memset(neigh, 0, sizeof(nNodefor1Hop_t));
-	            }
-	        }
+	        nw_clear_lost_nodes(id_lst);
 	        topoPtr->updateFlag = 1;  //to make route recalucate.
 #ifdef COEXIST_OPTI_EN
 			if((id==1) && (default_nw_type == NW_D2D) )
@@ -2826,7 +2855,7 @@ do \
         //check whether one of the lost sync node is father node.then
         //need to reset nw_st  value
         plLog(TRC, "MON idlst %d fa %d exist %d \n",id_lst,get_father_id(),exist_node);
-        if(id!=1 && id_lst)  // for leaf_nodes
+        if(!nw_local_is_root() && id_lst)
         {
             if (exist_node == false)
             {
@@ -2953,6 +2982,10 @@ s8 pack_join_cnf_msg(void)
 	    	if(cnf_msg_mon.node_map & (1<<n)  && cnf_msg_mon.retry[n]<MAX_JOIN_CNF_MSG_RETRIES)
 	    	{
 				memcpy(acc_cnf_node_ptr,&cached_join_cnf[n],sizeof(node_acc_info_t));
+				/* Use the father's values at transmit time so a global clock
+				 * adjustment between MSG3 and the batched MSG2 is reflected. */
+				acc_cnf_node_ptr->father_ta_adj = get_local_node_infos()->txTaAdj;
+				acc_cnf_node_ptr->father_clock_rank = get_local_node_infos()->layer;
 				cnf_msg_mon.retry[n]++;
 #ifdef COEXIST_OPTI_EN
 				if (cnf_msg_mon.retry[n] == MAX_JOIN_CNF_MSG_RETRIES)

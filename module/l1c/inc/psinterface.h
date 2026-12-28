@@ -182,6 +182,9 @@ typedef enum
     NVM_WRITE_MSG_ID,
     NVM_COPY_MSG_ID,
 
+    /* NW timer: elected root periodically yields for a wide (cs_type=0) listen */
+    NW_ROOT_PROBE_TIMER_ID,
+
     MODULE_MSG_INVALID
 }module_messages;
 
@@ -1239,4 +1242,3 @@ int dealloc_ps_msgbody(void** ppmsgbody);
 int ps_SendMsg(u16 src, u16 msgID, u16 dst, u32* msgBodyPtr, u16 len);
 BOOL generic_u32_tracker(ValueChangeTracker* vct, ...);
 #endif
-

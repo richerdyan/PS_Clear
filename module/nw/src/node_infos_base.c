@@ -261,6 +261,10 @@ void nw_node_Infos_base_Init(void)
     memset(&nList, 0, sizeof(neighborList_t));
     memset(&routeTable, 0, sizeof(routTable_t));
     memset(&topo, 0, sizeof(topo_t));
+    /* Topology roles: INVALID_NODE_TYPE (not CENTRA_NODE==0) marks an unknown/
+     * cleared role, otherwise zero-initialized topology looks like a valid root. */
+    for (i = 0; i < MAX_NODE_NUM; i++)
+        topo.role[i] = INVALID_NODE_TYPE;
 
     memset(&topo.heartBeatTim[0], 0xff, MAX_NODE_NUM * 2);  ///< for use 0xffff to indicate it is empty and invalid.
 

@@ -383,6 +383,10 @@ void nwTaskEntry(ul32 taskInPara)
                 }
                     break;
 
+                case NW_ROOT_PROBE_TIMER_ID:
+                    nw_root_probe_expire();
+                    break;
+
                 case NW_RECV_BEACON_TIMER_ID:
                     nw_beacon_recv_expired();
                     break;
@@ -505,4 +509,3 @@ void nwTaskEntry(ul32 taskInPara)
     }
 
 }
-

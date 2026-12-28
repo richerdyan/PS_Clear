@@ -1557,6 +1557,7 @@ void Trace_out(u16 src, u16 msgID, u16 dst, u32* msgBodyPtr)
         strcpy(Msg_mapping[AT_CMD_SDURECV_STATISTIC_TIMER_EXPIRED],"AT_CMD_SDURECV_STATISTIC_TIMER_EXPIRED");
         strcpy(Msg_mapping[AT_CMD_START_THROUGHPUTMODE],"AT_CMD_START_THROUGHPUTMODE");
         strcpy(Msg_mapping[NW_BEA_MON_TIMER_ID],"NW_BEA_MON_TIMER_ID");        
+        strcpy(Msg_mapping[NW_ROOT_PROBE_TIMER_ID],"NW_ROOT_PROBE_TIMER_ID");
         strcpy(Msg_mapping[MODULE_MSG_INVALID],"MODULE_MSG_INVALID");
 
         for (int i = 0; i < MODULE_MSG_INVALID; i++)

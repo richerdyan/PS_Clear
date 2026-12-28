@@ -1337,7 +1337,7 @@ void check_neighbor_node_offline(const u16 superf, const u16 radiof, const u16 s
                 topo->connectMap[i] = 0;
                 topo->fatherNodeId[i] = 0;
                 topo->payloadLvl[i] = 0;
-                topo->role[i] = 0;
+                topo->role[i] = INVALID_NODE_TYPE;
                 topo->taBaseCentra[i] = 0;
                 memset(&topo->topoEle[nodeId - 1][i], 0, sizeof(topo_matrix_ele_t));
                 plLog(INF,"Node %d is removed from 1 hop List. \r\n",(i+1));
@@ -1367,7 +1367,7 @@ void check_neighbor_node_offline(const u16 superf, const u16 radiof, const u16 s
                 topo->connectMap[i] = 0;
                 topo->fatherNodeId[i] = 0;
                 topo->payloadLvl[i] = 0;
-                topo->role[i] = 0;
+                topo->role[i] = INVALID_NODE_TYPE;
                 topo->taBaseCentra[i] = 0;
                 memset(&topo->topoEle[nodeId - 1][i], 0, sizeof(topo_matrix_ele_t));
 

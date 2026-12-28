@@ -71,10 +71,22 @@ u32 bea_mon_ticks = 0;  //to check the beacon alive counters
 u8 running_case_mark = 0;
 #define ROOT_RESEL_CONFIRM  (1)   /* multi-hop: confirm-window rounds before the min online node self-elects */
 #define ROOT_RESEL_SEARCH_DURA  (TIME_TO_TICKS(640))   /* multi-hop: search round = 640ms; isolated cold-start node N self-elects after ~980ms + (N-1)x640ms */
+/* S6/S7 slow-path: an elected root periodically yields the root role for a
+ * wide (cs_type=0) listen.  This breaks the stable dual-root state when the
+ * two cold-start clocks are too far apart for the root's 1ms cs_type=3
+ * neighbour search to hear the other root. */
+#define ROOT_PROBE_BASE          (TIME_TO_TICKS(2560))   /* first probe: 2.56s after election */
+#define ROOT_PROBE_JITTER        (TIME_TO_TICKS(1280))   /* 0..1.28s random phase */
+#define ROOT_PROBE_MAX_DELAY     (TIME_TO_TICKS(20000))  /* exponential-backoff cap */
+#define ROOT_PROBE_MIN_ROUNDS    (2U)                    /* 2x640ms minimum wide listen */
+#define ROOT_PROBE_ROUND_MOD     (4U)                    /* id-based extra rounds to break a simultaneous probe */
+#define ROOT_PROBE_ROUND_STEP    (2U)                    /* 1.28s margin > one 640ms search round */
 ra_st  nw_st = NW_INIT;
 bool has_join_network = FALSE;
 u8  rootNodeId = 1;             /* running root id (multi-hop root re-election); init = NVM nodeId==1 */
 static BOOL s_root_reselection_active = FALSE;
+static BOOL s_root_probe_active = FALSE;   /* this WAIT_ROOT_RESEL is a root yield-probe */
+static u8   s_root_probe_miss = 0;         /* failed probes, for exponential backoff */
 fault_handler_st f_handler_st = NW_NORMAL;
 tx_mac_buff_t pmsg_ctl_buff[TX_MAC_QUE_SIZE-1];
 
@@ -155,6 +167,7 @@ extern void setLogRefTimestamp(u32 clock_master);
     static OSAL_TIMER         bea_mon_tmr;
     static OSAL_TIMER         select_father_tmr;
     static OSAL_TIMER         flash_mirror_mon_tmr;   
+    static OSAL_TIMER         root_probe_tmr;
     //OSAL_TIMER         w_acc_timing_tmr;
 #ifdef PS_TEST    
     OSAL_TIMER         sim_msg_tmr;
@@ -176,6 +189,7 @@ extern void setLogRefTimestamp(u32 clock_master);
 #endif        
         {&select_father_tmr,"sel new father\0",nw_timer_dispos_entry,NW_FATHER_DECISIVE_TIMER_ID,WAIT_NEW_FATHER_ACK_DURA,0},
         {&flash_mirror_mon_tmr,"NVM data update\0",nw_timer_dispos_entry,NW_FLASH_MIRROR_MON_TIMER_ID,TIME_TO_TICKS(10*1000),0},
+        {&root_probe_tmr,"root probe\0",nw_timer_dispos_entry,NW_ROOT_PROBE_TIMER_ID,ROOT_PROBE_BASE,0},
         {NULL,"no timer\0",NULL,0,0,0},
     };
 
@@ -1243,10 +1257,211 @@ do \
                       (nw_st == NW_WAIT_ROOT_RESEL));
     }
 
+    static u8 nw_clock_root_id(u8 node);
+    static void nw_enter_root_reselection(void);
+
+    static u32 nw_root_probe_rand_state = 0;
+
+    /* Small local PRNG; DO NOT use rand(): the two cold-start nodes would see
+     * the same (unseeded) sequence and keep colliding on every probe. */
+    static u32 nw_root_probe_rand(void)
+    {
+        u32 x = nw_root_probe_rand_state;
+
+        if (x == 0)
+        {
+            x = osalTimeGet() ^ ((u32)get_own_node_id() * 0x9E3779B9UL) ^ 0x85EBCA6BUL;
+            if (x == 0)
+                x = 0x1F123BB5UL;
+        }
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        nw_root_probe_rand_state = x;
+        return x;
+    }
+
+    static u32 nw_root_probe_jitter(void)
+    {
+        return nw_root_probe_rand() % (ROOT_PROBE_JITTER + 1U);
+    }
+
+    static void nw_root_probe_arm(u32 delay_ticks)
+    {
+        if (delay_ticks < TMR_MIN_TIME)
+            delay_ticks = TMR_MIN_TIME;
+        NW_RUN_TIMER(root_probe_tmr, delay_ticks);
+    }
+
+    static u32 nw_root_probe_delay_ticks(void)
+    {
+        u32 delay = ROOT_PROBE_BASE;
+        u8 shift = s_root_probe_miss;
+
+        if (shift > 4U)
+            shift = 4U;
+        delay <<= shift;
+        if (delay > ROOT_PROBE_MAX_DELAY)
+            delay = ROOT_PROBE_MAX_DELAY;
+        return delay + nw_root_probe_jitter();
+    }
+
+    /* Listen window (in 640ms search rounds).  The id-dependent extra rounds
+     * make a smaller root finish probing first and start beaconing again while
+     * a larger root is still listening; the larger root then hears it and
+     * yields, even when both entered the probe at the same instant. */
+    static u8 nw_root_probe_rounds(void)
+    {
+        u8 myId = get_own_node_id();
+        u8 extra = (myId > 1U) ?
+                   (u8)(((myId - 1U) % ROOT_PROBE_ROUND_MOD) * ROOT_PROBE_ROUND_STEP) : 0U;
+
+        return (u8)(ROOT_PROBE_MIN_ROUNDS + extra);
+    }
+
+    /* True when at least one live node's clock path ends at this root.  Such a
+     * child depends on our beacon, so an isolated-root probe must not silence
+     * it for a full listen window. */
+    static BOOL nw_root_has_followers(void)
+    {
+        topo_t* topoPtr = get_topology();
+        neighborList_t* nListPtr = get_neighbour_list();
+        u8 myId = get_own_node_id();
+        u32 live = topoPtr->heartbeat | nListPtr->nListFor1HopMap;
+        u8 i;
+
+        for (i = 1; i <= MAX_NODE_NUM; i++)
+        {
+            u32 bit = (1UL << (i - 1));
+
+            if ((i == myId) || ((live & bit) == 0))
+                continue;
+            if (topoPtr->fatherNodeId[i - 1] == myId)
+                return TRUE;
+            if (nw_clock_root_id(i) == myId)
+                return TRUE;
+        }
+        return FALSE;
+    }
+
+    /* The one and only root-entry tail.  Shared by normal self-election and
+     * by a probe abort (root kept because the other root has a larger id). */
+    static void nw_elect_self_as_root(BOOL logSelfElect)
+    {
+        u8 myId = get_own_node_id();
+        topo_t* topoPtr = get_topology();
+
+        (void)logSelfElect;
+        s_root_reselection_active = FALSE;
+        rootNodeId = myId;
+        nw_beacon_monitor_suspend();
+        /* topology.heartbeat may still contain nodes relayed by the lost
+         * branch.  A new root must only advertise itself and its currently
+         * live direct neighbours; otherwise an old smaller root can be
+         * resurrected and immediately trigger the dual-root downgrade. */
+        topoPtr->heartbeat &= get_neighbour_list()->nListFor1HopMap;
+#ifdef PC_TEST
+        count = 0;
+        centra_node_init();
+        //TODO: report to upper laer.
+        //current node create network by itself
+        #if !defined(DYN_SF_SCHDL) && defined(STATIC_SF_ALLOC)
+        /*! Centra node initalizes static sf scheduler table. */
+        if((default_nw_type != NW_D2D) && (default_nw_type != NW_STAR))
+        {
+#ifdef DYNAMIC_SF_ALLOC
+            nw_resource_grant_init(max_node_cnt);
+#else
+            nw_sf_schdl_table_calc(max_node_cnt);
+            if(default_nw_type != NW_MESH_D2D)
+            {
+                nw_tx_rx_sf_schdl(0, RF_NUM_IN_REGION, 1);  //first allocation sf
+            }
+#endif
+        }
+        #endif
+        create_network();
+        calcNextMomentOfSysClkAdj(0);     //recalc next adjustment time
+#else
+        if (logSelfElect)
+            plLog(INF, "MeshSync: root resel node %d self-elects as root\n", myId);
+        deactive_all_nw_timers();   /* stop search timers + set nw_st = NW_L1C_READY */
+        count = 0;
+        centra_node_init();
+        #if !defined(DYN_SF_SCHDL) && defined(STATIC_SF_ALLOC)
+        if((default_nw_type != NW_D2D) && (default_nw_type != NW_STAR))
+        {
+#ifdef DYNAMIC_SF_ALLOC
+            nw_resource_grant_init(max_node_cnt);
+#else
+            nw_sf_schdl_table_calc(max_node_cnt);
+            if(default_nw_type != NW_MESH_D2D)
+            {
+                nw_tx_rx_sf_schdl(0, RF_NUM_IN_REGION, 1);
+            }
+#endif
+        }
+        #endif
+        create_network();
+        calcNextMomentOfSysClkAdj(0);
+#endif
+        /* create_network() has set NW_CENTRAL_SENDING_BEACON.  The child
+         * neighbours are still in nList; give them a fresh full lease in
+         * the new root epoch and re-arm the monitor timer. */
+        nw_beacon_monitor_rebuild();
+    }
+
+    /* Called when the root-probe timer expires.  An isolated elected root
+     * yields the role and does a wide (NS_INIT_SEARCH -> cs_type=0) listen via
+     * the existing root-reselection search path. */
+    void nw_root_probe_expire(void)
+    {
+        u8 myId = get_own_node_id();
+
+        if ((nw_st != NW_CENTRAL_SENDING_BEACON) || !nw_local_is_root())
+            return;
+        if (myId <= 1U)
+            return;
+        if (nw_root_has_followers())
+        {
+            /* A child depends on our beacon now; check again later. */
+            nw_root_probe_arm(nw_root_probe_delay_ticks());
+            return;
+        }
+
+        plLog(INF, "MeshSync: root probe node %d yields for wide listen rounds=%u\n",
+              myId, (unsigned int)nw_root_probe_rounds());
+        s_root_probe_active = TRUE;
+        nw_enter_root_reselection();
+        if (nw_st != NW_WAIT_ROOT_RESEL)
+        {
+            plLog(ERR, "MeshSync: root probe node %d failed to start wide search\n", myId);
+            s_root_probe_active = FALSE;
+            nw_elect_self_as_root(FALSE);
+            nw_root_probe_arm(nw_root_probe_delay_ticks());
+        }
+    }
+
+    /* We heard a larger root while probing: smaller nodeId must win, so stop
+     * listening and become a beaconing root again immediately. */
+    static void nw_root_probe_abort_keep_root(void)
+    {
+        u8 myId = get_own_node_id();
+
+        s_root_probe_active = FALSE;
+        /* The smaller root stays beaconing longer after an abort so the larger
+         * root's next probe can hear it; do not reset miss to 0 here. */
+        if (s_root_probe_miss < 8U)
+            s_root_probe_miss++;
+        plLog(INF, "MeshSync: root probe node %d keeps root, other root has larger id\n", myId);
+        nw_elect_self_as_root(FALSE);
+        if (myId > 1U)
+            nw_root_probe_arm(nw_root_probe_delay_ticks());
+    }
+
     void nw_node_search_expire(void)
     {
         BOOL root_resel = (nw_st == NW_WAIT_ROOT_RESEL);
-        topo_t* topoPtr = get_topology();
 #ifdef PC_TEST
         u8 ownNodeId = get_own_node_id();
 #endif
@@ -1267,14 +1482,26 @@ do \
         u32 peerMap = get_neighbour_list()->nListFor1HopMap;
         if ((myId >= 1) && (myId <= MAX_NODE_NUM))
             peerMap &= ~(1UL << (myId - 1));
-        u8 confirmRounds = ((!root_resel) && (!s_root_reselection_active) && (peerMap == 0)) ?
-                           (u8)((myId > 1) ? (myId - 1) : 0) : ROOT_RESEL_CONFIRM;
+        u8 confirmRounds;
+        if (s_root_probe_active)
+        {
+            /* Probe listen window: an id-dependent number of 640ms rounds
+             * (search_count++ below means N rounds need confirmRounds=N-1). */
+            confirmRounds = (u8)(nw_root_probe_rounds() - 1U);
+        }
+        else
+        {
+            confirmRounds = ((!root_resel) && (!s_root_reselection_active) && (peerMap == 0)) ?
+                            (u8)((myId > 1) ? (myId - 1) : 0) : ROOT_RESEL_CONFIRM;
+        }
 
         /* re-election uses a shorter search round for a fast confirm window */
         node_search_w_time_dura = ROOT_RESEL_SEARCH_DURA;
 
-        /* not the smallest online node: defer, keep searching */
-        if ((minOnline != 0) && (minOnline < myId))
+        /* not the smallest online node: defer, keep searching.  A root probe
+         * is a bounded wide-listen window, so it must not defer forever on a
+         * possibly stale smaller-node record. */
+        if (!s_root_probe_active && (minOnline != 0) && (minOnline < myId))
         {
             plLog(INF, "MeshSync: root resel defer minOnline=%d myId=%d\n", minOnline, myId);
             nw_st = NW_L1C_READY;
@@ -1323,64 +1550,28 @@ do \
         }
         else
         {
-            s_root_reselection_active = FALSE;
-            rootNodeId = myId;
-            nw_beacon_monitor_suspend();
-            /* topology.heartbeat may still contain nodes relayed by the lost
-             * branch.  A new root must only advertise itself and its currently
-             * live direct neighbours; otherwise an old smaller root can be
-             * resurrected and immediately trigger the dual-root downgrade. */
-            topoPtr->heartbeat &= get_neighbour_list()->nListFor1HopMap;
-#ifdef PC_TEST  
-            count = 0;
-            centra_node_init();
-            //TODO: report to upper laer.
-            //current node create network by itself
-            #if !defined(DYN_SF_SCHDL) && defined(STATIC_SF_ALLOC) 
-            /*! Centra node initalizes static sf scheduler table. */
-            if((default_nw_type != NW_D2D) && (default_nw_type != NW_STAR))
+            BOOL was_root_probe = s_root_probe_active;
+
+            s_root_probe_active = FALSE;
+            if (was_root_probe)
             {
-#ifdef DYNAMIC_SF_ALLOC
-                nw_resource_grant_init(max_node_cnt);
-#else
-                nw_sf_schdl_table_calc(max_node_cnt);
-				if(default_nw_type != NW_MESH_D2D)
-				{
-                    nw_tx_rx_sf_schdl(0, RF_NUM_IN_REGION, 1);  //first allocation sf
-				}
-#endif
+                u8 inc = (myId <= 2U) ? 2U : 1U;
+                if (s_root_probe_miss > (u8)(8U - inc))
+                    s_root_probe_miss = 8U;
+                else
+                    s_root_probe_miss = (u8)(s_root_probe_miss + inc);
+                plLog(INF, "MeshSync: root probe node %d timeout, keeps root (miss=%u)\n",
+                      myId, (unsigned int)s_root_probe_miss);
             }
-            #endif
-            create_network();
-            calcNextMomentOfSysClkAdj(0);     //recalc next adjustment time
-            //call the API to initialize the central node.
-#else
-            /* multi-hop root re-election: the min online node self-elects as the new root. */
-            plLog(INF, "MeshSync: root resel node %d self-elects as root\n", myId);
-            deactive_all_nw_timers();   /* stop search timers + set nw_st = NW_L1C_READY */
-            count = 0;
-            centra_node_init();
-            #if !defined(DYN_SF_SCHDL) && defined(STATIC_SF_ALLOC)
-            if((default_nw_type != NW_D2D) && (default_nw_type != NW_STAR))
+            else
             {
-#ifdef DYNAMIC_SF_ALLOC
-                nw_resource_grant_init(max_node_cnt);
-#else
-                nw_sf_schdl_table_calc(max_node_cnt);
-                if(default_nw_type != NW_MESH_D2D)
-                {
-                    nw_tx_rx_sf_schdl(0, RF_NUM_IN_REGION, 1);
-                }
-#endif
+                s_root_probe_miss = 0;
             }
-            #endif
-            create_network();
-            calcNextMomentOfSysClkAdj(0);
-#endif
-            /* create_network() has set NW_CENTRAL_SENDING_BEACON.  The child
-             * neighbours are still in nList; give them a fresh full lease in
-             * the new root epoch and re-arm the monitor timer. */
-            nw_beacon_monitor_rebuild();
+            nw_elect_self_as_root(!was_root_probe);
+            /* Any elected root (not the default power-on root1) periodically
+             * probes; the handler skips while it has followers. */
+            if (myId > 1U)
+                nw_root_probe_arm(nw_root_probe_delay_ticks());
         }
     }
 
@@ -1391,9 +1582,9 @@ do \
         topo_t* topoPtr = get_topology();
 
         /* only a real root (in NW_CENTRAL_SENDING_BEACON, set by create_network())
-           participates in dual-root resolution.  Do NOT use role==CENTRA_NODE here:
-           CENTRA_NODE is 0x00, so a still-joining node's zero-initialized role
-           would be mistaken for a root and falsely downgrade. */
+           participates in dual-root resolution.  Topology roles are initialized
+           and cleared to INVALID_NODE_TYPE (not the CENTRA_NODE==0 default), so
+           a still-joining/unknown node can no longer be mistaken for a root. */
         if (nw_st != NW_CENTRAL_SENDING_BEACON)
             return;
 
@@ -1402,6 +1593,9 @@ do \
             if ((topoPtr->role[k - 1] == CENTRA_NODE) && (topoPtr->heartbeat & (1UL << (k - 1))))
             {
                 plLog(INF, "MeshSync: dual root self(%d) downgrades, other root=%d\n", myId, k);
+                s_root_probe_active = FALSE;
+                s_root_probe_miss = 0;
+                osalTimerDeactivatee(&root_probe_tmr);
                 set_own_node_role(LEAF_NODE);
                 rootNodeId = k;
                 nw_st = NW_L1C_READY;
@@ -1724,11 +1918,47 @@ do \
 			}
 #endif
 
-        if (nw_st == NW_WAIT_ROOT_RESEL)
+        if ((nw_st == NW_WAIT_ROOT_RESEL) && (cal_clk_rank(bea_id) >= 0))
         {
             /* A beacon from a node that now has a valid clock path to a root
              * means another node has finished (or preserved) the election. */
-            if (cal_clk_rank(bea_id) >= 0)
+            if (s_root_probe_active)
+            {
+                u8 myId = get_own_node_id();
+                u8 otherRoot = nw_clock_root_id(bea_id);
+
+                if ((otherRoot != UNASSIGNED_NODE_ID) && (otherRoot < myId))
+                {
+                    /* Same priority rule as nw_dual_root_resolve(): the
+                     * smaller root wins, so yield and join its network. */
+                    s_root_probe_active = FALSE;
+                    s_root_probe_miss = 0;
+                    plLog(INF, "MeshSync: dual root self(%d) downgrades, other root=%d\n",
+                          myId, otherRoot);
+                    plLog(INF, "MeshSync: root reselection found clock node %d, try join\n", bea_id);
+                    nw_st = NW_W_BEACON;
+                    if (NW_OK != start_join_nw())
+                    {
+                        nw_st = NW_WAIT_ROOT_RESEL;
+                    }
+                    else
+                    {
+                        /* Leaving WAIT_ROOT_RESEL for a join: the election-round
+                         * timer must not fire while we are joining.  The normal
+                         * NW_W_BEACON path deactivates it in the same way. */
+                        osalTimerDeactivatee(&node_search_tmr);
+                        return;
+                    }
+                }
+                else
+                {
+                    /* I am the smaller root: do NOT surrender to a larger
+                     * root.  Stop listening and beacon again immediately. */
+                    nw_root_probe_abort_keep_root();
+                    return;
+                }
+            }
+            else
             {
                 plLog(INF, "MeshSync: root reselection found clock node %d, try join\n", bea_id);
                 nw_st = NW_W_BEACON;
@@ -2046,7 +2276,7 @@ do \
             topoPtr->connectMap[i] = 0;
             memset(&topoPtr->topoEle[i][0], 0, sizeof(topoPtr->topoEle[i]));
             topoPtr->fatherNodeId[i] = 0;
-            topoPtr->role[i] = 0;
+            topoPtr->role[i] = INVALID_NODE_TYPE;
             topoPtr->payloadLvl[i] = 0;
             topoPtr->taBaseCentra[i] = 0;
             plLog(INF,"id-%d lost and cleared\n",i+1);
@@ -2792,6 +3022,7 @@ do \
         osalTimerDeactivatee(&w_join_nw_cnf_tmr);
         osalTimerDeactivatee(&node_search_tmr);
         osalTimerDeactivatee(&beacon_recv_tmr);
+        osalTimerDeactivatee(&root_probe_tmr);
 #ifdef PS_TEST		
         osalTimerDeactivatee(&sim_msg_tmr);
 #endif
@@ -3165,7 +3396,7 @@ void nw_rlf_clear(u32       id_lst)
         osalSemPost(&topo_sem);
 
         lNodePtr->layer = 0;
-        lNodePtr->role = 0;
+        lNodePtr->role = 0;   /* local role: l1c treats >0 as non-centre */
         lNodePtr->fatherNodeId = 0;
         lNodePtr->superFrame = 0;
         lNodePtr->radioFrame = 0;
@@ -3206,7 +3437,7 @@ if(id_lst)
                 neigh->heartBeatTim = 0xffff;
 
                topoPtr->fatherNodeId[i] = 0;
-               topoPtr->role[i] = 0;
+               topoPtr->role[i] = INVALID_NODE_TYPE;
                topoPtr->payloadLvl[i] = 0;
                topoPtr->taBaseCentra[i] = 0;
                topoPtr->connectMap[i] = 0;

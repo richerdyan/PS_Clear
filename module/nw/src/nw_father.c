@@ -109,9 +109,14 @@ s8 cal_clk_rank(u8 node)
 bool back_trace_clk_rank(u8 node,u8 check_node,u8 *clk_rank)
 {
 	topo_t* tptr = get_topology();
-	u8 father = tptr->fatherNodeId[node-1];
+	u8 father;
 	u8 prefather = node;
 	u8 rank = 0;
+	u32 visited = 0;
+
+	if ((node < 1) || (node > MAX_NODE_NUM) || (clk_rank == TX_NULL))
+		return false;
+	father = tptr->fatherNodeId[node-1];
 	if ((father != check_node) || (father != prefather))
 	{
 		return false;
@@ -119,6 +124,17 @@ bool back_trace_clk_rank(u8 node,u8 check_node,u8 *clk_rank)
 	while ((father != CLOCK_RANK_0)
 		&& (father != check_node))
 	{
+		u32 bit;
+
+		/* Same cycle/bounds guard as cal_clk_rank(): a malformed chain must
+		 * return false instead of walking forever or indexing out of bounds. */
+		if ((father > MAX_NODE_NUM) || (rank >= MAX_NODE_NUM))
+			return false;
+		bit = (1UL << (father - 1));
+		if (visited & bit)
+			return false;
+		visited |= bit;
+
 		prefather = father;
 		father = tptr->fatherNodeId[father - 1];
 		if (prefather == father)
@@ -269,7 +285,13 @@ s8 father_lost_dispose(u8 nodeid)
 {
 	u8  cand_node = search_new_father(nodeid,nodeid);
 	topo_t* tptr = get_topology();
-	
+
+	if (cand_node == UNASSIGNED_NODE_ID)
+	{
+		plLog(ERR, "MeshSync: father lost node %d has no candidate\n", nodeid);
+		return NW_ERR;
+	}
+
 	tptr->fatherNodeId[nodeid - 1] = cand_node == UNASSIGNED_NODE_ID ? nodeid : cand_node;
 	//construct control package to old_father;
 	u32 len = CTRL_MSG_SIZE(NW_FATHER_LOST_UPDATE_S);
@@ -308,7 +330,7 @@ s8 father_lost_update_ack_msg_hdl(void* sduptr)
 {
 	u8 peer_node = (u8)GET_MSG_SENDER(sduptr);
 	if ((peer_node == UNASSIGNED_NODE_ID)
-		|| (peer_node >= MAX_NODE_NUM))
+		|| (peer_node > MAX_NODE_NUM))
 	{
 		plLog(ERR,"invalid NODE ID\n");
 		return NW_ERR;
@@ -327,7 +349,7 @@ s8 father_lost_update_ack_msg_hdl(void* sduptr)
 		return NW_ERR;
 	}
 	NW_FATHER_LOST_UPDATE_ACK_S* lost = (NW_FATHER_LOST_UPDATE_ACK_S*)(((nwSduIndMsg_t*)sduptr)->aucData+1);
-	candidates[peer_node - 1].nodeid = lost->clock_rank;
+	candidates[peer_node - 1].nodeid = lost->fatherid;
 	candidates[peer_node - 1].clk_rank = lost->clock_rank;
 	return NW_OK;
 

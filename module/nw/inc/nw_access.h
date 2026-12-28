@@ -377,6 +377,8 @@ void nw_beacon_recv_expired(void);
 void nw_nodeinfo_recv_hdl(L1C_NW_NODE_INFO_MSG_S*);
 //void l1c_nw_ta_report_ind_hdl(L1C_NW_TA_REPORT_IND_MSG_S * msgBody);
 void nw_node_search_expire(void);
+/* S6/S7 slow path: periodic root yield-probe wide listen timer. */
+void nw_root_probe_expire(void);
 
 /// <summary>
 /// the nodes to find network around.

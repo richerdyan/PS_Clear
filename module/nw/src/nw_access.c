@@ -102,6 +102,7 @@ static u8   s_root_resel_defer_rounds = 0; /* bounded defer wait within one scan
  * election forever.  node1 is the default root whose loss must be taken over
  * by the smallest survivor without waiting for it to come back. */
 static u8   s_root_resel_priority_peer = UNASSIGNED_NODE_ID;
+static void nw_root_probe_resume_for_child(u8 childId);
 fault_handler_st f_handler_st = NW_NORMAL;
 tx_mac_buff_t pmsg_ctl_buff[TX_MAC_QUE_SIZE-1];
 
@@ -483,6 +484,14 @@ extern void setLogRefTimestamp(u32 clock_master);
             return;
 #endif      
 
+        /* A root probe temporarily turns an elected root into a wide-listen
+         * searcher (WAIT_ROOT_RESEL/layer0).  If a child's msg3 reaches that
+         * listener, this root is still needed: abort the probe, restore the
+         * owner/root schedule before touching the receive-slot table below,
+         * and let the normal state/layer checks accept this same msg3. */
+        if ((myNodeId == msgbody->relay_father_node_id) &&
+            (msgbody->temp_id >= 1U) && (msgbody->temp_id <= MAX_NODE_NUM))
+            nw_root_probe_resume_for_child(msgbody->temp_id);
 
         sfSchdlPtr[msgbody->temp_id - 1][0].action = SF_RX_BEACON;  //don't detect pss again, only rx beacon        
         // BUGFIX: do NOT write sf1 here. In NW_MESH (NW_MESH_SF0_NUM==1) sf1 is the
@@ -1472,6 +1481,27 @@ do \
         if (s_root_probe_miss < 8U)
             s_root_probe_miss++;
         plLog(INF, "MeshSync: root probe node %d keeps root, other root has larger id\n", myId);
+        nw_elect_self_as_root(FALSE);
+        if (myId > 1U)
+            nw_root_probe_arm(nw_root_probe_delay_ticks());
+    }
+
+    /* A msg3 arriving during a root-probe wide-listen window is direct
+     * evidence that a child still needs this root.  Do not reject it because
+     * the probe temporarily set role=LEAF/layer=0: restore the owner/root
+     * state first, then let nw_join_nw_request_recv_hdl() process the same
+     * request through the normal CENTRAL-root path and answer with msg2. */
+    static void nw_root_probe_resume_for_child(u8 childId)
+    {
+        u8 myId = get_own_node_id();
+
+        if ((nw_st != NW_WAIT_ROOT_RESEL) || !s_root_probe_active)
+            return;
+
+        plLog(INF, "MeshSync: root probe node %d resumes root for msg3 child=%d\n",
+              myId, childId);
+        s_root_probe_active = FALSE;
+        s_root_probe_miss = 0;
         nw_elect_self_as_root(FALSE);
         if (myId > 1U)
             nw_root_probe_arm(nw_root_probe_delay_ticks());

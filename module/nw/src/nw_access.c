@@ -71,6 +71,12 @@ u32 bea_mon_ticks = 0;  //to check the beacon alive counters
 u8 running_case_mark = 0;
 #define ROOT_RESEL_CONFIRM  (1)   /* multi-hop: confirm-window rounds before the min online node self-elects */
 #define ROOT_RESEL_SEARCH_DURA  (TIME_TO_TICKS(640))   /* multi-hop: search round = 640ms; isolated cold-start node N self-elects after ~980ms + (N-1)x640ms */
+/* Keep one root-resel scan alive long enough for a live root's beacon to
+ * arrive, but do not reuse a stale sync forever: a discovered node may still
+ * be a non-root and only later win the election (S5: node3 hears node2 before
+ * node2 loses node1).  Four 640ms waits allow several beacon periods, then a
+ * fresh search re-learns the peer's current root role. */
+#define ROOT_RESEL_DEFER_WAIT_ROUNDS (4U)
 /* S6/S7 slow-path: an elected root periodically yields the root role for a
  * wide (cs_type=0) listen.  This breaks the stable dual-root state when the
  * two cold-start clocks are too far apart for the root's 1ms cs_type=3
@@ -87,6 +93,7 @@ u8  rootNodeId = 1;             /* running root id (multi-hop root re-election);
 static BOOL s_root_reselection_active = FALSE;
 static BOOL s_root_probe_active = FALSE;   /* this WAIT_ROOT_RESEL is a root yield-probe */
 static u8   s_root_probe_miss = 0;         /* failed probes, for exponential backoff */
+static u8   s_root_resel_defer_rounds = 0; /* bounded defer wait within one scan attempt */
 fault_handler_st f_handler_st = NW_NORMAL;
 tx_mac_buff_t pmsg_ctl_buff[TX_MAC_QUE_SIZE-1];
 
@@ -1353,6 +1360,7 @@ do \
 
         (void)logSelfElect;
         s_root_reselection_active = FALSE;
+        s_root_resel_defer_rounds = 0;
         rootNodeId = myId;
         nw_beacon_monitor_suspend();
         /* topology.heartbeat may still contain nodes relayed by the lost
@@ -1506,17 +1514,36 @@ do \
             plLog(INF, "MeshSync: root resel defer minOnline=%d myId=%d\n", minOnline, myId);
             if (root_resel)
             {
-                /* Already in a root-reselection search round.  Restarting it
-                 * with ALL_NODES_LOST here resets L1C/DSP DL sync every 640ms:
-                 * the node keeps seeing the live root in nodeinfo but never
-                 * gets long enough to receive its beacon and leave this
-                 * defer branch (seen in S11 after the non-root father dies).
-                 * Keep the current scan alive and wait one more round; the
-                 * beacon/nodeinfo handlers will advance or re-arm the timer. */
-                NW_RUN_TIMER(node_search_tmr, node_search_w_time_dura);
+                if (s_root_resel_defer_rounds < ROOT_RESEL_DEFER_WAIT_ROUNDS)
+                {
+                    /* Already in a root-reselection search round.  Restarting
+                     * it with ALL_NODES_LOST on every 640ms tick resets
+                     * L1C/DSP DL sync before the live root's beacon can arrive
+                     * (seen in S11 after the non-root father dies).  Keep the
+                     * current scan alive for a few rounds so it can finish. */
+                    s_root_resel_defer_rounds++;
+                    NW_RUN_TIMER(node_search_tmr, node_search_w_time_dura);
+                }
+                else
+                {
+                    /* The peer heard by this scan may have changed role since
+                     * nodeinfo was reported (S5: node2 was still a non-root
+                     * child when node3 found it, then became root).  A bounded
+                     * defer must eventually start a fresh search or node3 stays
+                     * in the old DL-sync/beacon window forever while node2's
+                     * root probe yields again because it has no follower. */
+                    plLog(INF, "MeshSync: root resel defer window expired, resync myId=%d\n", myId);
+                    s_root_resel_defer_rounds = 0;
+                    nw_st = NW_L1C_READY;
+                    if (NW_OK == start_find_net(ALL_NODES_LOST))
+                        nw_st = NW_WAIT_ROOT_RESEL;
+                    else
+                        NW_RUN_TIMER(node_search_tmr, node_search_w_time_dura);
+                }
             }
             else
             {
+                s_root_resel_defer_rounds = 0;
                 nw_st = NW_L1C_READY;
                 start_find_net(ALL_NODES_LOST);
             }
@@ -1719,6 +1746,7 @@ do \
             nw_st = NW_L1C_READY;
             if (NW_OK == start_find_net(ALL_NODES_LOST))
             {
+                s_root_resel_defer_rounds = 0;
                 if (s_root_reselection_active)
                     nw_st = NW_WAIT_ROOT_RESEL;
             }
@@ -1834,8 +1862,12 @@ do \
                 return;
             plLog(INF, "fast search\r\n");
             nw_st = NW_L1C_READY;
-            if ((NW_OK == start_find_net(ALL_NODES_LOST)) && root_resel)
-                nw_st = NW_WAIT_ROOT_RESEL;
+            if (NW_OK == start_find_net(ALL_NODES_LOST))
+            {
+                s_root_resel_defer_rounds = 0;
+                if (root_resel)
+                    nw_st = NW_WAIT_ROOT_RESEL;
+            }
             return;
         }
 
@@ -1854,6 +1886,9 @@ do \
 
         if(nw_st< NW_W_BEACON)
             nw_st = NW_W_BEACON;
+        /* This is a fresh beacon-acquisition attempt; allow a full bounded
+         * defer window before forcing another search. */
+        s_root_resel_defer_rounds = 0;
         //to reschedule node_search_tmr and update its duration.
         if(get_own_node_id()!=1)
         {
@@ -2130,6 +2165,7 @@ do \
 
         search_count = 0;
         join_cnf_count = 0;
+        s_root_resel_defer_rounds = 0;
         node_search_w_time_dura = ROOT_RESEL_SEARCH_DURA;
         s_root_reselection_active = TRUE;
         nw_st = NW_L1C_READY;
@@ -2835,6 +2871,7 @@ do \
                 topoPtr->heartbeat |= (1UL << (myNodeId - 1));
             }
             s_root_reselection_active = FALSE;
+            s_root_resel_defer_rounds = 0;
             nw_beacon_monitor_rebuild();
             plLog(INF, "MeshSync: join success father=%d txTaAdj=%d layer=%d\n",
                   get_own_father_node(), get_local_node_infos()->txTaAdj, get_local_node_infos()->layer);

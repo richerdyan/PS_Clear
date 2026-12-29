@@ -1504,9 +1504,22 @@ do \
         if (!s_root_probe_active && (minOnline != 0) && (minOnline < myId))
         {
             plLog(INF, "MeshSync: root resel defer minOnline=%d myId=%d\n", minOnline, myId);
-            nw_st = NW_L1C_READY;
-            if ((NW_OK == start_find_net(ALL_NODES_LOST)) && root_resel)
-                nw_st = NW_WAIT_ROOT_RESEL;
+            if (root_resel)
+            {
+                /* Already in a root-reselection search round.  Restarting it
+                 * with ALL_NODES_LOST here resets L1C/DSP DL sync every 640ms:
+                 * the node keeps seeing the live root in nodeinfo but never
+                 * gets long enough to receive its beacon and leave this
+                 * defer branch (seen in S11 after the non-root father dies).
+                 * Keep the current scan alive and wait one more round; the
+                 * beacon/nodeinfo handlers will advance or re-arm the timer. */
+                NW_RUN_TIMER(node_search_tmr, node_search_w_time_dura);
+            }
+            else
+            {
+                nw_st = NW_L1C_READY;
+                start_find_net(ALL_NODES_LOST);
+            }
             return;
         }
 
@@ -1598,9 +1611,26 @@ do \
                 osalTimerDeactivatee(&root_probe_tmr);
                 set_own_node_role(LEAF_NODE);
                 rootNodeId = k;
-                nw_st = NW_L1C_READY;
                 nw_beacon_monitor_suspend();
-                start_find_net(ALL_NODES_LOST);
+                /* The beacon that exposed this smaller root is already in
+                 * hand, so follow the same "yield and join" tail as the
+                 * probe/root-resel path.  Restarting a bare search here
+                 * left nw_st in START_NODE_DETECT, where the S11 defer fix
+                 * cannot apply: every 640ms node_search_tmr reset the scan
+                 * and node3 never reached select_father/msg3 after S7's
+                 * dual-root downgrade. */
+                nw_st = NW_W_BEACON;
+                if (NW_OK != start_join_nw())
+                {
+                    /* Candidate disappeared between beacon RX and select;
+                     * fall back to a regular root-reselection wait. */
+                    nw_st = NW_L1C_READY;
+                    nw_enter_root_reselection();
+                }
+                else
+                {
+                    osalTimerDeactivatee(&node_search_tmr);
+                }
                 return;
             }
         }
@@ -1827,7 +1857,21 @@ do \
         //to reschedule node_search_tmr and update its duration.
         if(get_own_node_id()!=1)
         {
-            NW_RUN_TIMER(node_search_tmr, TIME_TO_TICKS(32*2*10));
+            u32 wait_dura = TIME_TO_TICKS(32*2*10);
+            if (nw_st == NW_W_BEACON)
+            {
+                /* NODE_INFO is reported before L1C/DSP finishes DL sync.  The
+                 * first beacon can only be decoded after sync (one radio-frame
+                 * period), so a plain 640ms beacon-period timeout can fire
+                 * before the first beacon is delivered to NW.  If it wins the
+                 * race, nw_node_search_expire() restarts the search with
+                 * ALL_NODES_LOST and the node never reaches beacon_recv_tmr /
+                 * select_father / msg3.  Give DL sync one extra superframe;
+                 * once a beacon arrives nw_beacon_monitor_hdl() deactivates
+                 * this timer and uses beacon_recv_tmr instead. */
+                wait_dura += TIME_TO_TICKS(32*10);
+            }
+            NW_RUN_TIMER(node_search_tmr, wait_dura);
 		   	#ifdef COEXIST_OPTI_EN
             coexist.fram_offset = msgbody->rootsfn;
             coexist.offset_in_frame = msgbody->roottiming;

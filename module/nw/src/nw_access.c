@@ -94,6 +94,14 @@ static BOOL s_root_reselection_active = FALSE;
 static BOOL s_root_probe_active = FALSE;   /* this WAIT_ROOT_RESEL is a root yield-probe */
 static u8   s_root_probe_miss = 0;         /* failed probes, for exponential backoff */
 static u8   s_root_resel_defer_rounds = 0; /* bounded defer wait within one scan attempt */
+/* A non-root child that times out its smaller-ID father must not immediately
+ * elect itself ahead of that father: the father may still be alive and have
+ * just changed into the root role (S4: node3 loses node2 while node2 is
+ * becoming root2).  keep the lost ID as a virtual smaller candidate for one
+ * bounded defer window; expiry drops it so a truly dead parent cannot block
+ * election forever.  node1 is the default root whose loss must be taken over
+ * by the smallest survivor without waiting for it to come back. */
+static u8   s_root_resel_priority_peer = UNASSIGNED_NODE_ID;
 fault_handler_st f_handler_st = NW_NORMAL;
 tx_mac_buff_t pmsg_ctl_buff[TX_MAC_QUE_SIZE-1];
 
@@ -1361,6 +1369,7 @@ do \
         (void)logSelfElect;
         s_root_reselection_active = FALSE;
         s_root_resel_defer_rounds = 0;
+        s_root_resel_priority_peer = UNASSIGNED_NODE_ID;
         rootNodeId = myId;
         nw_beacon_monitor_suspend();
         /* topology.heartbeat may still contain nodes relayed by the lost
@@ -1440,6 +1449,7 @@ do \
         plLog(INF, "MeshSync: root probe node %d yields for wide listen rounds=%u\n",
               myId, (unsigned int)nw_root_probe_rounds());
         s_root_probe_active = TRUE;
+        s_root_resel_priority_peer = UNASSIGNED_NODE_ID;
         nw_enter_root_reselection();
         if (nw_st != NW_WAIT_ROOT_RESEL)
         {
@@ -1475,6 +1485,7 @@ do \
 #endif
         u8 myId = get_own_node_id();
         u8 minOnline = get_min_online_node_id();
+        u8 deferMinOnline = minOnline;
 
         /* A stale node_search_tmr may still fire after the node became a root or
          * joined the network.  It must never re-run centra_node_init()/create_network()
@@ -1506,12 +1517,20 @@ do \
         /* re-election uses a shorter search round for a fast confirm window */
         node_search_w_time_dura = ROOT_RESEL_SEARCH_DURA;
 
+        /* A lost smaller father was removed from the 1-hop map by
+         * nw_clear_lost_nodes().  If no other smaller live neighbour is known,
+         * keep its ID as a candidate for this bounded wait so role handover
+         * (non-root father -> root) has time to deliver its new beacon. */
+        if ((s_root_resel_priority_peer != UNASSIGNED_NODE_ID) &&
+            (s_root_resel_priority_peer < deferMinOnline))
+            deferMinOnline = s_root_resel_priority_peer;
+
         /* not the smallest online node: defer, keep searching.  A root probe
          * is a bounded wide-listen window, so it must not defer forever on a
          * possibly stale smaller-node record. */
-        if (!s_root_probe_active && (minOnline != 0) && (minOnline < myId))
+        if (!s_root_probe_active && (deferMinOnline != 0) && (deferMinOnline < myId))
         {
-            plLog(INF, "MeshSync: root resel defer minOnline=%d myId=%d\n", minOnline, myId);
+            plLog(INF, "MeshSync: root resel defer minOnline=%d myId=%d\n", deferMinOnline, myId);
             if (root_resel)
             {
                 if (s_root_resel_defer_rounds < ROOT_RESEL_DEFER_WAIT_ROUNDS)
@@ -1534,6 +1553,7 @@ do \
                      * root probe yields again because it has no follower. */
                     plLog(INF, "MeshSync: root resel defer window expired, resync myId=%d\n", myId);
                     s_root_resel_defer_rounds = 0;
+                    s_root_resel_priority_peer = UNASSIGNED_NODE_ID;
                     nw_st = NW_L1C_READY;
                     if (NW_OK == start_find_net(ALL_NODES_LOST))
                         nw_st = NW_WAIT_ROOT_RESEL;
@@ -1544,6 +1564,7 @@ do \
             else
             {
                 s_root_resel_defer_rounds = 0;
+                s_root_resel_priority_peer = UNASSIGNED_NODE_ID;
                 nw_st = NW_L1C_READY;
                 start_find_net(ALL_NODES_LOST);
             }
@@ -1652,6 +1673,7 @@ do \
                     /* Candidate disappeared between beacon RX and select;
                      * fall back to a regular root-reselection wait. */
                     nw_st = NW_L1C_READY;
+                    s_root_resel_priority_peer = UNASSIGNED_NODE_ID;
                     nw_enter_root_reselection();
                 }
                 else
@@ -1864,7 +1886,11 @@ do \
             nw_st = NW_L1C_READY;
             if (NW_OK == start_find_net(ALL_NODES_LOST))
             {
-                s_root_resel_defer_rounds = 0;
+                /* An empty fast-search must not extend the virtual hold for a
+                 * missing smaller father; only real nodeinfo/beacon evidence
+                 * may renew that wait window. */
+                if (s_root_resel_priority_peer == UNASSIGNED_NODE_ID)
+                    s_root_resel_defer_rounds = 0;
                 if (root_resel)
                     nw_st = NW_WAIT_ROOT_RESEL;
             }
@@ -1888,7 +1914,8 @@ do \
             nw_st = NW_W_BEACON;
         /* This is a fresh beacon-acquisition attempt; allow a full bounded
          * defer window before forcing another search. */
-        s_root_resel_defer_rounds = 0;
+        if (s_root_resel_priority_peer == UNASSIGNED_NODE_ID)
+            s_root_resel_defer_rounds = 0;
         //to reschedule node_search_tmr and update its duration.
         if(get_own_node_id()!=1)
         {
@@ -2193,6 +2220,21 @@ do \
         {
             plLog(INF, "MeshSync: clock path lost idList=0x%x cause=%d father=%d -> election\n",
                   id_list, rea, father);
+            /* A smaller non-default-root father may still be alive and just
+             * switched from child/proxy to root; keep its ID as a virtual
+             * candidate for the bounded defer window handled by
+             * nw_node_search_expire().  Do not hold root1: when the default
+             * root is lost, the smallest survivor must take over immediately. */
+            if (fatherLost && (father > 1U) && (father < local))
+            {
+                s_root_resel_priority_peer = father;
+                plLog(INF, "MeshSync: root resel hold lost smaller father=%d myId=%d\n",
+                      father, local);
+            }
+            else
+            {
+                s_root_resel_priority_peer = UNASSIGNED_NODE_ID;
+            }
             nw_enter_root_reselection();
             return;
         }
@@ -2872,6 +2914,7 @@ do \
             }
             s_root_reselection_active = FALSE;
             s_root_resel_defer_rounds = 0;
+            s_root_resel_priority_peer = UNASSIGNED_NODE_ID;
             nw_beacon_monitor_rebuild();
             plLog(INF, "MeshSync: join success father=%d txTaAdj=%d layer=%d\n",
                   get_own_father_node(), get_local_node_infos()->txTaAdj, get_local_node_infos()->layer);
